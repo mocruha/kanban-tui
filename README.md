@@ -1,10 +1,12 @@
 # kanban
 
-Quadro Kanban pessoal no terminal (Go + Bubble Tea). Por padrão, 3 colunas —
-A Fazer / Fazendo / Feito — empilhadas de cima para baixo (A Fazer no topo,
-Feito embaixo), com os cards de cada coluna também empilhados, um por linha
-para o título caber por extenso. Salvos em JSON legível que você pode editar
-em qualquer editor.
+Quadro Kanban pessoal no terminal (Go + Bubble Tea + Lip Gloss). Vários
+quadros num banco SQLite. Cada quadro tem 1–6 colunas empilhadas de cima para
+baixo, na ordem do fluxo, com os cards de cada coluna um por linha. As lanes
+seguem um gradiente sequencial (mesma matiz, do claro no topo ao escuro em
+baixo); a coluna focada tem borda grossa; cards concluídos aparecem tachados.
+O mouse funciona: arraste cards entre colunas, clique para focar, roda para
+rolar a lista.
 
 ## Smoke dev-task
 Pipeline assíncrono validado em 2026-11-30.
@@ -17,33 +19,45 @@ Pipeline assíncrono validado em 2026-11-30.
 Ou, direto: `go build -o kanban .`
 
 ## Uso
-    kanban                    # usa ~/.local/share/kanban/board.json
-    kanban --file meukan.json
+    kanban                    # menu: lista os quadros, n cria um novo
+    kanban teste              # abre "teste"; se não existir, cria (3 colunas)
+    kanban --columns 4 teste  # cria "teste" com 4 colunas (1–6)
+    kanban --db outro.db      # banco em outro caminho
+
+`kanban nome` com quadro existente é idempotente: abre, e `--columns` é
+ignorado. Os dados vivem em `~/.local/share/kanban/kanban.db` (WAL). Se na
+primeira abertura existir um `board.json` legado no mesmo diretório e o banco
+ainda não tiver quadros, ele é importado como o quadro `board` e renomeado
+para `board.json.migrated`.
 
 ## Teclas
-    ← →        trocar coluna        1 … 9   mover o card p/ coluna
+    ← →        trocar coluna        1 … 6   mover o card p/ coluna
     ↑ ↓        mover cursor         J / K   mover o card dentro da coluna
     Enter      editar título        n       novo card (fim da coluna)
+    x          concluir/reabrir     r       renomear a coluna
     d d        apagar (2× confirma) u       desfazer
     Ctrl+Y     refazer              ?       ajuda completa
     q/Esc      sair
 
+Mouse: clicar foca o card/coluna; arrastar um card para outra coluna (ou
+reordenar na mesma) move ao soltar — soltar fora do quadro cancela; a roda
+rola a lista da coluna sob o cursor. No menu: ↑↓ seleciona, Enter abre,
+`n` cria (nome + número de colunas), `q` sai.
+
 Durante a digitação: Enter confirma, Esc cancela, espaço no título é normal.
-Ctrl+Z também desfaz. A lista rola sozinha para manter o card focado à vista.
+Renomear para um título que já existe em outra coluna é recusado (o editor
+mostra o erro). Ctrl+Z também desfaz; desfazer/refazer cobrem cards, ordem,
+conclusão e nomes de coluna. A lista rola sozinha para manter o card focado
+à vista.
 
 ## Salvamento
-Cada alteração é gravada em disco na hora (gravação atômica: temporário +
-fsync + rename no mesmo diretório). Se a gravação falhar, o rodapé mostra o
-erro e o app tenta de novo ao sair. Se **outra** instância (ou você mesmo pelo
-editor) alterou o arquivo durante a sessão, a versão do disco é guardada em
-`board.json.bak` antes de ser sobrescrita.
+Cada alteração é gravada no SQLite na hora (transação; reescrita das colunas
+e cards do quadro). Se a gravação falhar, o rodapé mostra o erro e o app
+tenta de novo ao sair. Duas instâncias abertas sobre o mesmo quadro: a última
+gravação vence (sem backup .bak — o WAL só garante que o arquivo nunca corrompe).
 
 ## Formato
-`{"columns":[{"title":"A Fazer","cards":["..."]}, ...]}` — N colunas
-(3 por padrão), empilhadas de cima para baixo: a primeira do JSON fica no
-topo e a última embaixo; dentro de cada coluna os cards vêm na ordem da
-lista, um por linha. Os títulos podem ser renomeados à mão e novas colunas
-podem ser adicionadas. O app recusa abrir (mostra o caminho e o motivo) se o
-JSON estiver corrompido, não houver coluna, houver título vazio/repetido ou o
-arquivo passar de 10 MiB; conserte na mão ou aponte `--file` para outro
-caminho.
+Banco SQLite com tabelas `boards` (nome único), `columns` (posição e título
+por quadro) e `cards` (posição, título e flag `done` por coluna). A ordem de
+tudo é a das posições. Não é mais JSON editável à mão; para inspecionar:
+`sqlite3 ~/.local/share/kanban/kanban.db 'SELECT * FROM cards'`.

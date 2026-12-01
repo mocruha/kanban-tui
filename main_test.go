@@ -1,7 +1,6 @@
 package main
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,81 +12,44 @@ import (
 	"kanban/internal/ui"
 )
 
-// TestSaverPersistsInOrder cobre o gravador do main: cada SaveMsg vira disco
-// e o desfecho volta pelo callback, em ordem.
+// TestSaverPersistsInOrder cobre o gravador do main: cada SaveMsg vira o
+// banco e o desfecho volta pelo callback, em ordem.
 func TestSaverPersistsInOrder(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "board.json")
-	if err := store.Save(path, store.Default()); err != nil {
+	st, err := store.Open(filepath.Join(t.TempDir(), "kanban.db"))
+	if err != nil {
 		t.Fatal(err)
 	}
-	board, err := store.Load(path)
+	defer st.Close()
+	board, err := st.CreateBoard("ordem", 3)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	results := make(chan ui.SaveResultMsg, 4)
-	s := newSaver(func(r ui.SaveResultMsg) { results <- r })
+	s := newSaver(st, func(r ui.SaveResultMsg) { results <- r })
 
 	for i, title := range []string{"um", "dois", "tres"} {
-		board.Columns[0].Cards = append(board.Columns[0].Cards, title)
-		s.save(ui.SaveMsg{Board: board, Path: path})
+		board.Columns[0].Cards = append(board.Columns[0].Cards, store.Card{Title: title})
+		s.save(ui.SaveMsg{Board: board})
 		if r := <-results; r.Err != nil {
 			t.Fatalf("gravação %d falhou: %v", i, r.Err)
 		}
 	}
 	s.stop()
 
-	got, err := store.Load(path)
+	got, err := st.LoadBoard(board.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(got.Columns[0].Cards, ",") != "um,dois,tres" {
-		t.Errorf("disco deveria ter as 3 gravações na ordem, obtive %#v", got.Columns[0].Cards)
+	var titles []string
+	for _, c := range got.Columns[0].Cards {
+		titles = append(titles, c.Title)
 	}
-	if _, err := s.result(); err != nil {
+	if strings.Join(titles, ",") != "um,dois,tres" {
+		t.Errorf("banco deveria ter as 3 gravações na ordem, obtive %#v", got.Columns[0].Cards)
+	}
+	if err := s.result(); err != nil {
 		t.Errorf("result: %v", err)
-	}
-}
-
-// TestSaverDetectsConflict verifica que gravar por cima do arquivo de outra
-// instância gera board.json.bak com a versão que estava no disco.
-func TestSaverDetectsConflict(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "board.json")
-	ours := store.Default()
-	ours.Columns[0].Cards = []string{"nossa"}
-	if err := store.Save(path, ours); err != nil {
-		t.Fatal(err)
-	}
-	ours, err := store.Load(path) // ModTime da nossa leitura
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	other := store.Default()
-	other.Columns[0].Cards = []string{"da outra instância"}
-	if err := store.Save(path, other); err != nil {
-		t.Fatal(err)
-	}
-	future := time.Now().Add(time.Hour)
-	if err := os.Chtimes(path, future, future); err != nil { // garante mtime diferente
-		t.Fatal(err)
-	}
-
-	results := make(chan ui.SaveResultMsg, 1)
-	s := newSaver(func(r ui.SaveResultMsg) { results <- r })
-	s.save(ui.SaveMsg{Board: ours, Path: path})
-	r := <-results
-	s.stop()
-
-	if !r.Conflicted {
-		t.Error("Callback deveria reportar conflito (arquivo mudou desde o último save)")
-	}
-	bak, err := os.ReadFile(path + ".bak")
-	if err != nil || !strings.Contains(string(bak), "da outra instância") {
-		t.Errorf(".bak deveria guardar a versão do disco: err=%v\n%s", err, bak)
-	}
-	if conf, _ := s.result(); !conf {
-		t.Error("result() deveria lembrar do conflito")
 	}
 }
 
@@ -98,9 +60,18 @@ func TestSaveSinkWired(t *testing.T) {
 	ui.SetSaveDst(func(m ui.SaveMsg) { got <- m })
 	defer ui.SetSaveDst(nil)
 
-	b := store.Default()
-	b.Columns[0].Cards = []string{"a"}
-	var cur tea.Model = ui.New(b, "/tmp/sink.json")
+	st, err := store.Open(filepath.Join(t.TempDir(), "kanban.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	b, err := st.CreateBoard("sink", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Columns[0].Cards = []store.Card{{Title: "a"}}
+
+	var cur tea.Model = ui.New(b)
 	var cmd tea.Cmd
 	cur, cmd = cur.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")}) // move "a" p/ Fazendo
 	if cmd == nil {
@@ -108,7 +79,7 @@ func TestSaveSinkWired(t *testing.T) {
 	}
 	select {
 	case m := <-got:
-		if m.Path != "/tmp/sink.json" || len(m.Board.Columns[1].Cards) != 1 {
+		if m.Board != b || len(m.Board.Columns[1].Cards) != 1 {
 			t.Errorf("SaveMsg inesperado: %#v", m)
 		}
 	case <-time.After(time.Second):

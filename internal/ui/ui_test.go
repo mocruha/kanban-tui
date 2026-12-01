@@ -3,11 +3,14 @@ package ui
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/lucasb-eyer/go-colorful"
 	"github.com/mattn/go-runewidth"
 
 	"kanban/internal/store"
@@ -55,7 +58,7 @@ func send(t *testing.T, m Model, keys ...string) Model {
 }
 
 func newTestModel() Model {
-	return New(store.Default(), "/tmp/board-test.json")
+	return New(store.Default())
 }
 
 func TestNavigationArrows(t *testing.T) {
@@ -93,18 +96,20 @@ func TestWindowSizeMsg(t *testing.T) {
 func seededModel(t *testing.T, col0 ...string) Model {
 	t.Helper()
 	b := store.Default()
-	b.Columns[0].Cards = append(b.Columns[0].Cards, col0...)
-	return New(b, "/tmp/board-test.json")
+	for _, s := range col0 {
+		b.Columns[0].Cards = append(b.Columns[0].Cards, store.Card{Title: s})
+	}
+	return New(b)
 }
 
 func TestMoveCardToColumn(t *testing.T) {
 	m := seededModel(t, "a", "b")
 	m = send(t, m, "down") // foca "b"
 	m = send(t, m, "2")    // move para Fazendo
-	if got := m.cards(0); len(got) != 1 || got[0] != "a" {
+	if got := m.cards(0); len(got) != 1 || got[0].Title != "a" {
 		t.Errorf("A Fazer deveria sobrar [a], obtive %#v", got)
 	}
-	if got := m.cards(1); len(got) != 1 || got[0] != "b" {
+	if got := m.cards(1); len(got) != 1 || got[0].Title != "b" {
 		t.Errorf("Fazendo deveria ter [b], obtive %#v", got)
 	}
 	if m.col != 1 || m.card != 0 {
@@ -118,7 +123,7 @@ func TestMoveCardToColumn(t *testing.T) {
 
 func TestAddCardByTyping(t *testing.T) {
 	m := send(t, newTestModel(), "n", "o", "i", "enter") // n abre input; digita "oi"
-	if got := m.cards(0); len(got) != 1 || got[0] != "oi" {
+	if got := m.cards(0); len(got) != 1 || got[0].Title != "oi" {
 		t.Errorf("novo card: queria [oi], obtive %#v", got)
 	}
 	if m.mode != modeBrowse {
@@ -163,7 +168,7 @@ func TestEnterOpensEditorWithPrefilledValue(t *testing.T) {
 func TestEditCancelledKeepsOriginal(t *testing.T) {
 	m := seededModel(t, "antigo")
 	m = send(t, m, "enter", "x", "y", "esc") // digita e cancela
-	if got := m.cards(0); len(got) != 1 || got[0] != "antigo" {
+	if got := m.cards(0); len(got) != 1 || got[0].Title != "antigo" {
 		t.Errorf("Esc na edição deveria preservar o título: %#v", got)
 	}
 }
@@ -173,7 +178,7 @@ func TestCommitEditReplacesInPlace(t *testing.T) {
 	m = send(t, m, "down", "down", "enter") // abre edição de "tres"
 	m.ti.SetValue("quatro")
 	m = send(t, m, "enter") // confirma
-	if got := m.cards(0); len(got) != 3 || got[2] != "quatro" {
+	if got := m.cards(0); len(got) != 3 || got[2].Title != "quatro" {
 		t.Errorf("edição in-place: queria [um dois quatro], obtive %#v", got)
 	}
 	if m.card != 2 {
@@ -186,7 +191,7 @@ func TestCommitNewAppendsAtEnd(t *testing.T) {
 	m = send(t, m, "n")
 	m.ti.SetValue("dois")
 	m = send(t, m, "enter")
-	if got := m.cards(0); len(got) != 2 || got[1] != "dois" || m.card != 1 {
+	if got := m.cards(0); len(got) != 2 || got[1].Title != "dois" || m.card != 1 {
 		t.Errorf("novo card vai p/ o fim com cursor: %#v cursor=(%d,%d)", got, m.col, m.card)
 	}
 }
@@ -202,13 +207,13 @@ func TestDeleteCard(t *testing.T) {
 		t.Fatalf("nada deveria ser apagado antes da confirmação: %#v", got)
 	}
 	m = send(t, m, "d") // confirma
-	if got := m.cards(0); len(got) != 2 || got[1] != "b" {
+	if got := m.cards(0); len(got) != 2 || got[1].Title != "b" {
 		t.Errorf("apagar 'c': queria [a b], obtive %#v", got)
 	}
 	if m.card != 1 {
 		t.Errorf("cursor deveria ter feito clamp p/ 1, obtive %d", m.card)
 	}
-	if len(m.undo) != 1 || m.undo[0].cards[0][2] != "c" {
+	if len(m.undo) != 1 || m.undo[0].cards[0][2].Title != "c" {
 		t.Errorf("undo deveria guardar o estado com 'c', obtive %#v", m.undo)
 	}
 }
@@ -236,7 +241,7 @@ func TestUndoRestoresInPlace(t *testing.T) {
 	m := seededModel(t, "a", "b", "c")
 	m = send(t, m, "down", "d", "d") // apaga "b"
 	m = send(t, m, "u")
-	if got := m.cards(0); len(got) != 3 || got[1] != "b" {
+	if got := m.cards(0); len(got) != 3 || got[1].Title != "b" {
 		t.Errorf("undo deveria reinserir 'b' no índice 1: %#v", got)
 	}
 	if m.col != 0 || m.card != 1 {
@@ -251,11 +256,11 @@ func TestUndoRestoresInPlace(t *testing.T) {
 func TestMoveIsUndoable(t *testing.T) {
 	m := seededModel(t, "a", "b")
 	m = send(t, m, "2") // move "a" para Fazendo
-	if got := m.cards(1); len(got) != 1 || got[0] != "a" {
+	if got := m.cards(1); len(got) != 1 || got[0].Title != "a" {
 		t.Fatalf("mover falhou: %#v", got)
 	}
 	m = send(t, m, "u")
-	if got := m.cards(0); len(got) != 2 || got[0] != "a" {
+	if got := m.cards(0); len(got) != 2 || got[0].Title != "a" {
 		t.Errorf("undo do mover deveria devolver 'a' ao topo: %#v", got)
 	}
 	if got := m.cards(1); len(got) != 0 {
@@ -273,19 +278,19 @@ func TestUndoStackLevels(t *testing.T) {
 	m = send(t, m, "enter")  // cria "c"
 	m = send(t, m, "d", "d") // apaga "c"
 	m = send(t, m, "2")      // move "b" p/ Fazendo
-	if got := m.cards(0); len(got) != 1 || got[0] != "a" || len(m.cards(1)) != 1 {
+	if got := m.cards(0); len(got) != 1 || got[0].Title != "a" || len(m.cards(1)) != 1 {
 		t.Fatalf("estado inesperado: %#v / %#v", got, m.cards(1))
 	}
 	m = send(t, m, "u", "u") // desfaz o move e o apagar
-	if got := m.cards(0); len(got) != 3 || got[1] != "b" || got[2] != "c" || len(m.cards(1)) != 0 {
+	if got := m.cards(0); len(got) != 3 || got[1].Title != "b" || got[2].Title != "c" || len(m.cards(1)) != 0 {
 		t.Errorf("2 undos deveriam restaurar [a b c] e esvaziar Fazendo: %#v / %#v", got, m.cards(1))
 	}
 	m = send(t, m, "u") // desfaz a criação de "c"
-	if got := m.cards(0); len(got) != 2 || got[1] != "b" {
+	if got := m.cards(0); len(got) != 2 || got[1].Title != "b" {
 		t.Errorf("3º undo deveria tirar 'c': %#v", got)
 	}
 	m = send(t, m, "ctrl+y") // refaz a criação de "c"
-	if got := m.cards(0); len(got) != 3 || got[2] != "c" {
+	if got := m.cards(0); len(got) != 3 || got[2].Title != "c" {
 		t.Errorf("redo deveria recriar 'c': %#v", got)
 	}
 }
@@ -352,8 +357,8 @@ func TestViewEditorVisible(t *testing.T) {
 func TestViewRuneSafeTruncation(t *testing.T) {
 	// "café" acentuado: truncamento por len() de bytes quebraria o "…".
 	b := store.Default()
-	b.Columns[0].Cards = []string{"café ☕ café ☕ café ☕ café ☕ café ☕ café ☕ café ☕ café ☕"}
-	m := New(b, "/tmp/x.json")
+	b.Columns[0].Cards = []store.Card{{Title: "café ☕ café ☕ café ☕ café ☕ café ☕ café ☕ café ☕ café ☕"}}
+	m := New(b)
 	m.width = 42 // colunas estreitas -> forçar truncamento
 	view := m.View()
 	if !strings.Contains(view, "café") || !strings.Contains(view, "…") {
@@ -380,9 +385,9 @@ func TestTruncateCellWidth(t *testing.T) {
 
 func TestViewWideCharsFitColumns(t *testing.T) {
 	b := store.Default()
-	b.Columns[0].Cards = []string{"日本語のとても長いタイトル", "🎉 festa 🎉 festa 🎉"}
-	b.Columns[1].Cards = []string{"日本語"}
-	m := New(b, "/tmp/x.json")
+	b.Columns[0].Cards = []store.Card{{Title: "日本語のとても長いタイトル"}, {Title: "🎉 festa 🎉 festa 🎉"}}
+	b.Columns[1].Cards = []store.Card{{Title: "日本語"}}
+	m := New(b)
 	m.width = 42
 	for _, line := range strings.Split(m.View(), "\n") {
 		if w := runewidth.StringWidth(line); w > 44 {
@@ -423,14 +428,14 @@ func TestScrollKeepsFocusVisible(t *testing.T) {
 func TestReorderWithinColumn(t *testing.T) {
 	m := seededModel(t, "a", "b", "c")
 	m = send(t, m, "down", "J") // "b" desce
-	if got := m.cards(0); got[0] != "a" || got[1] != "c" || got[2] != "b" {
+	if got := m.cards(0); got[0].Title != "a" || got[1].Title != "c" || got[2].Title != "b" {
 		t.Errorf("J deveria descer 'b': %#v", got)
 	}
 	if m.card != 2 {
 		t.Errorf("cursor deveria acompanhar o card (2), obtive %d", m.card)
 	}
 	m = send(t, m, "K", "K", "K") // sobe até o topo e para
-	if got := m.cards(0); got[0] != "b" || got[1] != "a" || got[2] != "c" {
+	if got := m.cards(0); got[0].Title != "b" || got[1].Title != "a" || got[2].Title != "c" {
 		t.Errorf("K deveria subir 'b' ao topo (e parar lá): %#v", got)
 	}
 	if m.card != 0 || len(m.undo) != 3 {
@@ -440,32 +445,32 @@ func TestReorderWithinColumn(t *testing.T) {
 
 func TestMoveToColumnThenReorderKeepsRelativeOrder(t *testing.T) {
 	b := store.Default()
-	b.Columns[0].Cards = []string{"a", "b"}
-	b.Columns[1].Cards = []string{"x", "y", "z"}
-	m := New(b, "/tmp/x.json")
+	b.Columns[0].Cards = []store.Card{{Title: "a"}, {Title: "b"}}
+	b.Columns[1].Cards = []store.Card{{Title: "x"}, {Title: "y"}, {Title: "z"}}
+	m := New(b)
 	m = send(t, m, "right", "down", "down") // "z" em Fazendo
 	m = send(t, m, "1")
-	if got := m.cards(0); len(got) != 3 || got[2] != "z" {
+	if got := m.cards(0); len(got) != 3 || got[2].Title != "z" {
 		t.Errorf("deveria anexar 'z' no fim de A Fazer: %#v", got)
 	}
 	if m.col != 0 || m.card != 2 {
 		t.Errorf("cursor deveria seguir p/ (0,2), obtive (%d,%d)", m.col, m.card)
 	}
-	if got := m.cards(1); len(got) != 2 || got[0] != "x" || got[1] != "y" {
+	if got := m.cards(1); len(got) != 2 || got[0].Title != "x" || got[1].Title != "y" {
 		t.Errorf("coluna de origem deveria manter ordem: %#v", got)
 	}
 }
 
 func TestFourColumnsSupported(t *testing.T) {
 	b := &store.Board{Columns: []store.Column{
-		{Title: "Backlog", Cards: []string{"a"}},
-		{Title: "A Fazer", Cards: []string{}},
-		{Title: "Fazendo", Cards: []string{}},
-		{Title: "Feito", Cards: []string{}},
+		{Title: "Backlog", Cards: []store.Card{{Title: "a"}}},
+		{Title: "A Fazer", Cards: []store.Card{}},
+		{Title: "Fazendo", Cards: []store.Card{}},
+		{Title: "Feito", Cards: []store.Card{}},
 	}}
-	m := New(b, "/tmp/x.json")
+	m := New(b)
 	m = send(t, m, "4") // dígito 4 move "a" p/ a 4ª coluna
-	if got := m.cards(3); len(got) != 1 || got[0] != "a" {
+	if got := m.cards(3); len(got) != 1 || got[0].Title != "a" {
 		t.Errorf("dígito 4 deveria mover p/ a 4ª coluna: %#v", got)
 	}
 	if m.col != 3 {
@@ -525,7 +530,358 @@ func TestNoOpActionsDoNotSave(t *testing.T) {
 	}
 	if _, cmd := m.Update(k("2")); cmd == nil {
 		t.Error("mover deveria pedir save")
-	} else if save, ok := cmd().(SaveMsg); !ok || save.Path != m.Path || save.Board != m.Board {
+	} else if save, ok := cmd().(SaveMsg); !ok || save.Board != m.Board {
 		t.Errorf("comando de save deveria emitir ui.SaveMsg do quadro atual, obtive %#v", cmd())
+	}
+}
+
+func TestRenameColumn(t *testing.T) {
+	m := seededModel(t, "a")
+	m = send(t, m, "r")
+	if m.mode != modeRenameColumn {
+		t.Fatalf("r deveria abrir renomear, modo=%d", m.mode)
+	}
+	if m.ti.Value() != "A Fazer" {
+		t.Errorf("input pré-carregado: obtive %q", m.ti.Value())
+	}
+	m.ti.SetValue("Backlog")
+	m = send(t, m, "enter")
+	if m.Board.Columns[0].Title != "Backlog" {
+		t.Errorf("rename deveria commits: %q", m.Board.Columns[0].Title)
+	}
+	if m.mode != modeBrowse {
+		t.Errorf("enter deveria fechar o editor, modo=%d", m.mode)
+	}
+	if !strings.Contains(m.View(), "Backlog (1)") {
+		t.Errorf("View deveria mostrar o título novo:\n%s", m.View())
+	}
+
+	m = send(t, m, "u") // undo restaura o título
+	if m.Board.Columns[0].Title != "A Fazer" {
+		t.Errorf("undo do rename: queria 'A Fazer', obtive %q", m.Board.Columns[0].Title)
+	}
+
+	// duplicado: editor fica aberto com erro, nada muda
+	m = send(t, m, "right") // coluna 1 (Fazendo)
+	m = send(t, m, "r")
+	m.ti.SetValue("A Fazer")
+	m = send(t, m, "enter")
+	if m.mode != modeRenameColumn {
+		t.Errorf("duplicado deveria manter o editor aberto, modo=%d", m.mode)
+	}
+	if m.editErr == "" {
+		t.Error("duplicado deveria setar editErr")
+	}
+	if m.Board.Columns[1].Title != "Fazendo" {
+		t.Errorf("duplicado não deveria renomear: %q", m.Board.Columns[1].Title)
+	}
+	if !strings.Contains(m.View(), "título já existe") {
+		t.Error("footer do editor deveria mostrar o erro")
+	}
+	m = send(t, m, "esc") // cancela limpo
+	if m.editErr != "" || m.mode != modeBrowse {
+		t.Error("esc deveria fechar limpando editErr")
+	}
+
+	// vazio: fecha sem alterar e sem undo
+	m = send(t, m, "r")
+	m.ti.SetValue("")
+	before := len(m.undo)
+	m = send(t, m, "enter")
+	if m.Board.Columns[1].Title != "Fazendo" {
+		t.Error("título vazio não deveria renomear")
+	}
+	if len(m.undo) != before {
+		t.Error("título vazio não deveria gerar undo")
+	}
+	if m.mode != modeBrowse {
+		t.Error("vazio deveria fechar o editor")
+	}
+
+	// igual: nada mudou → sem undo nem save
+	m = send(t, m, "r")
+	m.ti.SetValue("Fazendo")
+	if _, cmd := m.Update(k("enter")); cmd != nil {
+		t.Error("rename para o mesmo título não deveria pedir save")
+	}
+}
+
+func TestToggleDonePersistsAndUndo(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "kanban.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	b, err := st.CreateBoard("p", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Columns[0].Cards = []store.Card{{Title: "a"}}
+	m := New(b)
+
+	m = send(t, m, "x") // conclui
+	if !m.Board.Columns[0].Cards[0].Done {
+		t.Fatal("x deveria marcar Done")
+	}
+	if !m.Changed {
+		t.Error("toggle deveria marcar Changed")
+	}
+	if err := st.SaveBoard(m.Board); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.LoadBoard(b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Columns[0].Cards[0].Done {
+		t.Error("done deveria sobreviver a save+load")
+	}
+
+	m = send(t, m, "x") // devolve
+	if m.Board.Columns[0].Cards[0].Done {
+		t.Error("segundo x deveria desmarcar")
+	}
+	m = send(t, m, "x", "x") // marca de novo
+	m = send(t, m, "u")      // undo do último toggle → volta a true? pushUndo antes do toggle: u restaura estado com Done=true...
+	if m.Board.Columns[0].Cards[0].Done != true {
+		t.Error("undo do toggle deveria restaurar o estado anterior (Done=true)")
+	}
+	m = send(t, m, "u") // desfaz o primeiro toggle da sequência (Done=false→...=false)
+	if m.Board.Columns[0].Cards[0].Done {
+		t.Error("undo adicional deveria devolver Done=false")
+	}
+	m = send(t, m, "ctrl+y") // redo
+	if !m.Board.Columns[0].Cards[0].Done {
+		t.Error("redo deveria refazer o toggle")
+	}
+
+	// coluna vazia: no-op sem save
+	m2 := New(b)
+	m2 = send(t, m2, "right")
+	if _, cmd := m2.Update(k("x")); cmd != nil {
+		t.Error("x em coluna vazia não deveria pedir save")
+	}
+}
+
+// mouse constrói um tea.MouseMsg (coordenadas 0-based, como o parser SGR entrega).
+func mouse(action tea.MouseAction, button tea.MouseButton, x, y int) tea.Msg {
+	return tea.MouseMsg{Action: action, Button: button, X: x, Y: y}
+}
+
+// geomModel fixa o tamanho da tela para geometria determinística:
+// visibleRows = 24-4 = 20, 3 lanes → budget = (20-2-9)/3 = 3.
+// Layout: y0=2; lane0 (2 cards): corpo em y 4-5, fim em 6; lane1 começa em 8
+// (borda 8, header 9, card em 10); lane2 começa em 14.
+func geomModel(t *testing.T, cols ...[]string) Model {
+	t.Helper()
+	b := store.Default()
+	for i, cs := range cols {
+		for _, s := range cs {
+			b.Columns[i].Cards = append(b.Columns[i].Cards, store.Card{Title: s})
+		}
+	}
+	m := New(b)
+	cur, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = cur.(Model)
+	if got := m.laneBudget(); got != 3 {
+		t.Fatalf("budget esperado 3, obtive %d", got)
+	}
+	return m
+}
+
+func TestMouseTargetGeometry(t *testing.T) {
+	m := geomModel(t, []string{"a", "b"}, []string{"x"}, nil)
+	if col, idx, kind := m.mouseTarget(10, 4); kind != hitCard || col != 0 || idx != 0 {
+		t.Errorf("card 'a': queria (0,0,card), obtive (%d,%d,%d)", col, idx, kind)
+	}
+	if col, idx, kind := m.mouseTarget(10, 5); kind != hitCard || idx != 1 {
+		t.Errorf("card 'b': queria (_,1,card), obtive (%d,%d,%d)", col, idx, kind)
+	}
+	if col, idx, kind := m.mouseTarget(10, 9); kind != hitLane || col != 1 {
+		t.Errorf("header da lane 1: queria (1,_,lane), obtive (%d,%d,%d)", col, idx, kind)
+	}
+	if _, idx, kind := m.mouseTarget(10, 10); kind != hitCard || idx != 0 {
+		t.Errorf("card 'x': queria (_,0,card), obtive (%d,%d,%d)", 0, idx, kind)
+	}
+	if _, _, kind := m.mouseTarget(10, 0); kind != hitNone { // cabeçalho do app
+		t.Errorf("y=0 deveria ser hitNone, obtive %d", kind)
+	}
+	if _, _, kind := m.mouseTarget(10, 100); kind != hitNone { // abaixo do quadro
+		t.Errorf("y=100 deveria ser hitNone, obtive %d", kind)
+	}
+	if _, _, kind := m.mouseTarget(900, 4); kind != hitNone { // fora da largura
+		t.Errorf("x grande deveria ser hitNone, obtive %d", kind)
+	}
+}
+
+func TestMouseDragMoveAndUndo(t *testing.T) {
+	m := geomModel(t, []string{"a", "b"}, []string{"x"}, nil)
+	m = send(t, m, "q") // (o send do teste ignora msgs não-chave; mantém estado)
+	// press sobre 'b' (lane 0, y=5)
+	cur, _ := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 5))
+	m = cur.(Model)
+	if m.drag == nil || m.drag.srcCol != 0 || m.drag.srcCard != 1 {
+		t.Fatalf("press deveria iniciar drag: %+v", m.drag)
+	}
+	// motion até o header da lane 1 (y=9)
+	cur, _ = m.Update(mouse(tea.MouseActionMotion, tea.MouseButtonLeft, 10, 9))
+	m = cur.(Model)
+	if m.drag.overCol != 1 {
+		t.Errorf("motion: overCol deveria ser 1, obtive %d", m.drag.overCol)
+	}
+	// release no fim da lane 1 (hitLane) → 'b' vai para o fim
+	cur, cmd := m.Update(mouse(tea.MouseActionRelease, tea.MouseButtonLeft, 10, 9))
+	m = cur.(Model)
+	if cmd == nil {
+		t.Fatal("drop deveria pedir save")
+	}
+	if m.drag != nil {
+		t.Error("release deveria limpar drag")
+	}
+	if len(m.cards(0)) != 1 || m.cards(0)[0].Title != "a" {
+		t.Errorf("origem: queria [a], obtive %#v", m.cards(0))
+	}
+	if got := m.cards(1); len(got) != 2 || got[1].Title != "b" {
+		t.Errorf("destino: queria [x b], obtive %#v", got)
+	}
+	// undo desfaz o drag
+	m = send(t, m, "u")
+	if len(m.cards(0)) != 2 || len(m.cards(1)) != 1 {
+		t.Errorf("undo do drag falhou: %#v / %#v", m.cards(0), m.cards(1))
+	}
+}
+
+func TestMouseDragReleaseOutsideIsNoOp(t *testing.T) {
+	m := geomModel(t, []string{"a"}, []string{"x"}, nil)
+	cur, _ := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 4))
+	m = cur.(Model)
+	cur, cmd := m.Update(mouse(tea.MouseActionRelease, tea.MouseButtonLeft, 10, 100))
+	m = cur.(Model)
+	if m.drag != nil {
+		t.Error("drag deveria ser limpo no release")
+	}
+	if cmd != nil {
+		t.Error("release fora do quadro não deveria pedir save")
+	}
+	if len(m.cards(0)) != 1 || len(m.cards(1)) != 1 {
+		t.Error("nada deveria ter se movido")
+	}
+}
+
+func TestMouseDragReorderSameColumn(t *testing.T) {
+	m := geomModel(t, []string{"a", "b", "c"}, nil, nil)
+	cur, _ := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 4)) // 'a'
+	m = cur.(Model)
+	cur, cmd := m.Update(mouse(tea.MouseActionRelease, tea.MouseButtonLeft, 10, 6)) // linha do 'c'
+	m = cur.(Model)
+	if cmd == nil {
+		t.Fatal("reorder deveria pedir save")
+	}
+	got := m.cards(0)
+	if len(got) != 3 || got[0].Title != "b" || got[1].Title != "c" || got[2].Title != "a" {
+		t.Errorf("queria [b c a], obtive %#v", got)
+	}
+	// soltar em cima do próprio card: no-op
+	cur, cmd = m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 4)) // 'b' (idx 0)
+	m = cur.(Model)
+	if _, cmd = m.Update(mouse(tea.MouseActionMotion, tea.MouseButtonLeft, 10, 4)); cmd != nil {
+		t.Error("motion não deveria pedir save")
+	}
+	cur, cmd = m.Update(mouse(tea.MouseActionRelease, tea.MouseButtonLeft, 10, 4))
+	if cmd != nil {
+		t.Error("soltar no mesmo lugar não deveria pedir save")
+	}
+	_ = cur
+}
+
+func TestMouseWheelScrollsNoSave(t *testing.T) {
+	var many []string
+	for i := range 10 {
+		many = append(many, fmt.Sprintf("m%02d", i))
+	}
+	m := geomModel(t, many, nil, nil)
+	cur, cmd := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonWheelDown, 10, 5))
+	m = cur.(Model)
+	if cmd != nil {
+		t.Error("wheel não deveria pedir save")
+	}
+	if m.scroll[0] != 1 {
+		t.Errorf("wheel down deveria rolar p/ baixo, scroll=%d", m.scroll[0])
+	}
+	cur, _ = m.Update(mouse(tea.MouseActionPress, tea.MouseButtonWheelUp, 10, 5))
+	m = cur.(Model)
+	if m.scroll[0] != 0 {
+		t.Errorf("wheel up deveria voltar, scroll=%d", m.scroll[0])
+	}
+	// wheel no fim da lista: clampa
+	for range 20 {
+		cur, _ = m.Update(mouse(tea.MouseActionPress, tea.MouseButtonWheelDown, 10, 5))
+		m = cur.(Model)
+	}
+	if m.scroll[0] != 9 {
+		t.Errorf("clamp: queria 9, obtive %d", m.scroll[0])
+	}
+}
+
+func TestMouseIgnoredOutsideBrowse(t *testing.T) {
+	m := geomModel(t, []string{"a"}, nil, nil)
+	m = send(t, m, "n") // modo editor
+	cur, cmd := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 4))
+	m = cur.(Model)
+	if cmd != nil || m.drag != nil || m.col != 0 {
+		t.Error("mouse deveria ser ignorado no editor")
+	}
+}
+
+func TestColumnRamp(t *testing.T) {
+	for _, n := range []int{1, 3, 6} {
+		ramp := columnRamp(n)
+		if len(ramp) != n {
+			t.Fatalf("n=%d: len(ramp)=%d", n, len(ramp))
+		}
+		var prevL float64 = -1
+		for i, c := range ramp {
+			col, err := colorful.Hex(string(c))
+			if err != nil {
+				t.Fatalf("ramp[%d] não é hex válido: %q", i, c)
+			}
+			l, _, _ := col.Lab()
+			if l > prevL+1e-9 && i > 0 {
+				t.Errorf("luminância deveria decrescer com o fluxo: ramp[%d] L=%.2f > ramp[%d] L=%.2f", i, l, i-1, prevL)
+			}
+			prevL = l
+		}
+	}
+	first := columnRamp(3)[0]
+	last := columnRamp(3)[2]
+	if first == last {
+		t.Error("ramp de 3 colunas deveria ter cores distintas")
+	}
+}
+
+func TestTruncateANSIAware(t *testing.T) {
+	// entrada estilizada que precisa de corte: a saída cabe na largura e não
+	// vaza SGR pela metade (ansi.Truncate remove os escapes ao cortar).
+	styled := cardDone.Render("concluído comprido")
+	got := truncate(styled, 10)
+	if w := ansi.StringWidth(got); w > 10 {
+		t.Errorf("truncate ANSI: %q tem %d células", got, w)
+	}
+	// estilizado que cabe passa intacto (runewidth cortaria por bytes de escape).
+	short := cardDone.Render("ok")
+	if truncate(short, 10) != short {
+		t.Errorf("truncate não deveria tocar em texto que cabe: %q", truncate(short, 10))
+	}
+}
+
+func TestViewDoneCardKeepsWidth(t *testing.T) {
+	b := store.Default()
+	b.Columns[0].Cards = []store.Card{{Title: "um título bem comprido para cortar", Done: true}}
+	m := New(b)
+	m.width = 40
+	for _, line := range strings.Split(m.View(), "\n") {
+		if w := ansi.StringWidth(line); w > 42 {
+			t.Errorf("linha com %d células (limite 42): %q", w, line)
+		}
 	}
 }

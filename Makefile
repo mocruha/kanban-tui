@@ -1,5 +1,5 @@
 BIN  := $(HOME)/local/bin/kanban
-PATHFILE ?= $(HOME)/.local/share/kanban/board.json
+PATHFILE ?= $(HOME)/.local/share/kanban/kanban.db
 
 .PHONY: build test vet fmt install uninstall
 
@@ -20,4 +20,4 @@ install: build
 	install -m 0755 kanban $(BIN)
 
 uninstall:
-	rm -f $(BIN) $(BIN).bak $(PATHFILE).bak
+	rm -f $(BIN)
