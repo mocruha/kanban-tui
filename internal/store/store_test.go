@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -397,5 +398,40 @@ func TestOpenLegacyRejectsBlankOrDuplicateTitle(t *testing.T) {
 				t.Error("JSON rejeitado deveria continuar no lugar")
 			}
 		})
+	}
+}
+
+// TestRoundTripColumnsAndCards — porta do teste pedido pela dev-task de smoke
+// (round-trip de colunas e cards preservando ordem e títulos). O caminho era
+// JSON; agora round-trip é SQLite.
+func TestRoundTripColumnsAndCards(t *testing.T) {
+	s := openTemp(t)
+	b, err := s.CreateBoard("smoke", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Columns = []Column{
+		{Title: "Backlog", Cards: []Card{{Title: "ideia"}, {Title: "outra ideia"}}},
+		{Title: "A Fazer", Cards: []Card{}},
+		{Title: "Fazendo", Cards: []Card{{Title: "tarefa em andamento"}}},
+		{Title: "Feito", Cards: []Card{{Title: "concluída", Done: true}}},
+	}
+	if err := s.SaveBoard(b); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LoadBoard(b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Columns) != len(b.Columns) {
+		t.Fatalf("queria %d colunas, obtive %d", len(b.Columns), len(got.Columns))
+	}
+	for i, want := range b.Columns {
+		if got.Columns[i].Title != want.Title {
+			t.Errorf("coluna %d: queria título %q, obtive %q", i, want.Title, got.Columns[i].Title)
+		}
+		if !reflect.DeepEqual(got.Columns[i].Cards, want.Cards) {
+			t.Errorf("coluna %d: queria cards %#v, obtive %#v", i, want.Cards, got.Columns[i].Cards)
+		}
 	}
 }

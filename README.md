@@ -8,6 +8,9 @@ baixo); a coluna focada tem borda grossa; cards concluídos aparecem tachados.
 O mouse funciona: arraste cards entre colunas, clique para focar, roda para
 rolar a lista.
 
+## Smoke dev-task
+Pipeline assíncrono validado em 2026-11-30.
+
 ## Instalação
     make install      # compila e instala em ~/local/bin/kanban
     make test         # testes (com -race)
