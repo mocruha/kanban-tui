@@ -52,7 +52,7 @@ func SetSaveDst(dst func(SaveMsg)) {
 }
 
 type snapshot struct {
-	cards     [][]string // cópia dos cards de cada coluna
+	cards     [][]store.Card // cópia dos cards de cada coluna (inclui Done)
 	col, card int
 }
 
@@ -109,7 +109,7 @@ func New(board *store.Board, path string) Model {
 
 func (m Model) Init() tea.Cmd { return nil }
 
-func (m Model) cards(c int) []string { return m.Board.Columns[c].Cards }
+func (m Model) cards(c int) []store.Card { return m.Board.Columns[c].Cards }
 
 // clampCard ajusta o cursor quando a coluna mudou ou perdeu cards.
 func (m *Model) clampCard() {
@@ -135,9 +135,9 @@ func (m *Model) clampCardIn(c int) {
 
 // snapshot copia o estado atual do quadro + cursor para a pilha de undo.
 func (m *Model) snapshot() snapshot {
-	cards := make([][]string, len(m.Board.Columns))
+	cards := make([][]store.Card, len(m.Board.Columns))
 	for i, c := range m.Board.Columns {
-		cards[i] = append([]string{}, c.Cards...)
+		cards[i] = append([]store.Card{}, c.Cards...)
 	}
 	return snapshot{cards: cards, col: m.col, card: m.card}
 }
@@ -155,7 +155,7 @@ func (m *Model) pushUndo() {
 func (m *Model) restore(s snapshot) {
 	for i := range m.Board.Columns {
 		if i < len(s.cards) {
-			m.Board.Columns[i].Cards = append([]string{}, s.cards[i]...)
+			m.Board.Columns[i].Cards = append([]store.Card{}, s.cards[i]...)
 		}
 	}
 	m.col = min(max(s.col, 0), len(m.Board.Columns)-1)
@@ -199,13 +199,13 @@ func (m Model) changed() (tea.Model, tea.Cmd) {
 	return m, func() tea.Msg { return msg }
 }
 
-// insertCard insere title na posição idx da coluna col e leva o cursor junto.
-func (m *Model) insertCard(col, idx int, title string) {
-	c := &m.Board.Columns[col]
-	idx = min(max(idx, 0), len(c.Cards))
-	c.Cards = append(c.Cards, "")
-	copy(c.Cards[idx+1:], c.Cards[idx:])
-	c.Cards[idx] = title
+// insertCard insere c na posição idx da coluna col e leva o cursor junto.
+func (m *Model) insertCard(col, idx int, c store.Card) {
+	dst := &m.Board.Columns[col]
+	idx = min(max(idx, 0), len(dst.Cards))
+	dst.Cards = append(dst.Cards, store.Card{})
+	copy(dst.Cards[idx+1:], dst.Cards[idx:])
+	dst.Cards[idx] = c
 	m.col, m.card = col, idx
 }
 
@@ -221,9 +221,9 @@ func (m *Model) moveCard(target, pos int) {
 	if target == m.col && pos == m.card {
 		return
 	}
-	title := src.Cards[m.card]
+	card := src.Cards[m.card]
 	src.Cards = append(src.Cards[:m.card], src.Cards[m.card+1:]...)
-	m.insertCard(target, pos, title)
+	m.insertCard(target, pos, card)
 }
 
 // moveFocusedToColumn manda o card para o fim da coluna target; a coluna
@@ -356,7 +356,7 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.mode = modeEdit
 		m.editingIdx = m.card
-		m.ti.SetValue(cards[m.card])
+		m.ti.SetValue(cards[m.card].Title)
 		m.ti.CursorEnd()
 		m.ti.Focus()
 		return m, nil
@@ -412,17 +412,17 @@ func (m Model) updateEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return closeEditor(), nil
 		case m.mode == modeNew:
 			m.pushUndo()
-			c.Cards = append(c.Cards, title)
+			c.Cards = append(c.Cards, store.Card{Title: title})
 			m.card = len(c.Cards) - 1
 		case m.mode == modeEdit:
 			if m.editingIdx < 0 || m.editingIdx >= len(c.Cards) {
 				return closeEditor(), nil
 			}
-			if c.Cards[m.editingIdx] == title {
+			if c.Cards[m.editingIdx].Title == title {
 				return closeEditor(), nil // nada mudou: sem undo nem save
 			}
 			m.pushUndo()
-			c.Cards[m.editingIdx] = title
+			c.Cards[m.editingIdx].Title = title // preserva .Done
 			m.card = m.editingIdx
 		default:
 			return closeEditor(), nil
@@ -500,7 +500,7 @@ func (m Model) laneView(i, w, budget int) string {
 		top := window(m.scroll[i], vis, focus, len(col.Cards))
 		shown := min(len(col.Cards)-top, vis)
 		for j := top; j < top+shown; j++ {
-			txt := truncate(col.Cards[j], content-3) // " ▸ " custa 3 células
+			txt := truncate(col.Cards[j].Title, content-3) // " ▸ " custa 3 células
 			if active && j == m.card {
 				lines = append(lines, cardFocused.Render(" ▸ "+txt))
 			} else {
@@ -536,7 +536,7 @@ func (m Model) footer() string {
 		help += " · u desfazer · Ctrl+Y refazer · ? fechar"
 		return dim.Render(truncate(help, w))
 	case modeConfirmDelete:
-		return confirmStyleB.Render(truncate(fmt.Sprintf("Apagar %q? d confirma · qualquer outra tecla cancela", truncate(m.cards(m.col)[m.card], 40)), w))
+		return confirmStyleB.Render(truncate(fmt.Sprintf("Apagar %q? d confirma · qualquer outra tecla cancela", truncate(m.cards(m.col)[m.card].Title, 40)), w))
 	}
 	parts := []string{"←→ coluna", "↑↓ card", "n novo", "q sair"}
 	if len(m.cards(m.col)) > 0 {

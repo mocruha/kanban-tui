@@ -29,7 +29,7 @@ func TestSaverPersistsInOrder(t *testing.T) {
 	s := newSaver(func(r ui.SaveResultMsg) { results <- r })
 
 	for i, title := range []string{"um", "dois", "tres"} {
-		board.Columns[0].Cards = append(board.Columns[0].Cards, title)
+		board.Columns[0].Cards = append(board.Columns[0].Cards, store.Card{Title: title})
 		s.save(ui.SaveMsg{Board: board, Path: path})
 		if r := <-results; r.Err != nil {
 			t.Fatalf("gravação %d falhou: %v", i, r.Err)
@@ -41,7 +41,11 @@ func TestSaverPersistsInOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(got.Columns[0].Cards, ",") != "um,dois,tres" {
+	var titles []string
+	for _, c := range got.Columns[0].Cards {
+		titles = append(titles, c.Title)
+	}
+	if strings.Join(titles, ",") != "um,dois,tres" {
 		t.Errorf("disco deveria ter as 3 gravações na ordem, obtive %#v", got.Columns[0].Cards)
 	}
 	if _, err := s.result(); err != nil {
@@ -54,7 +58,7 @@ func TestSaverPersistsInOrder(t *testing.T) {
 func TestSaverDetectsConflict(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "board.json")
 	ours := store.Default()
-	ours.Columns[0].Cards = []string{"nossa"}
+	ours.Columns[0].Cards = []store.Card{{Title: "nossa"}}
 	if err := store.Save(path, ours); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +68,7 @@ func TestSaverDetectsConflict(t *testing.T) {
 	}
 
 	other := store.Default()
-	other.Columns[0].Cards = []string{"da outra instância"}
+	other.Columns[0].Cards = []store.Card{{Title: "da outra instância"}}
 	if err := store.Save(path, other); err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +103,7 @@ func TestSaveSinkWired(t *testing.T) {
 	defer ui.SetSaveDst(nil)
 
 	b := store.Default()
-	b.Columns[0].Cards = []string{"a"}
+	b.Columns[0].Cards = []store.Card{{Title: "a"}}
 	var cur tea.Model = ui.New(b, "/tmp/sink.json")
 	var cmd tea.Cmd
 	cur, cmd = cur.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("2")}) // move "a" p/ Fazendo

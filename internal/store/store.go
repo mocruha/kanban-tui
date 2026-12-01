@@ -1,4 +1,5 @@
-// Package store lê e grava o quadro Kanban em um JSON simples e legível.
+// Package store lê e grava os quadros Kanban em SQLite (sqlite.go). O
+// JSON legado (este arquivo) ainda é lido/escrito até o cutover do main.
 package store
 
 import (
@@ -11,6 +12,9 @@ import (
 	"time"
 )
 
+// MaxColumns é o limite de colunas por quadro.
+const MaxColumns = 6
+
 const (
 	ColTodo  = "A Fazer"
 	ColDoing = "Fazendo"
@@ -20,35 +24,102 @@ const (
 	MaxFileSize = 10 << 20 // 10 MiB
 )
 
-// Column é uma coluna do quadro. Cards é fatia não-nil sempre.
-type Column struct {
-	Title string   `json:"title"`
-	Cards []string `json:"cards"`
+// Card é uma tarefa: título e flag de concluída (renderizada tachada).
+type Card struct {
+	Title string
+	Done  bool
 }
 
-// Board é o quadro inteiro. Suporta N colunas (≥ 1), na ordem em que estão
-// gravadas; Default() cria as três fixas A Fazer / Fazendo / Feito.
-type Board struct {
-	Columns []Column `json:"columns"`
+// Column é uma coluna do quadro. Cards é fatia não-nil sempre.
+type Column struct {
+	Title string
+	Cards []Card
+}
 
-	// ModTime é o mtime do arquivo no momento em que foi lido (zero se não
-	// existia). Usado para detectar outra instância/editores gravando por cima.
-	ModTime time.Time `json:"-"`
+// Board é o quadro inteiro. Suporta N colunas (1..MaxColumns), na ordem em
+// que estão gravadas. ID e Name identificam o quadro no banco; Default() e a
+// leitura legada criam quadros sem ID.
+type Board struct {
+	ID      int64
+	Name    string
+	Columns []Column
+
+	// ModTime é o mtime do arquivo JSON no momento da leitura (zero se não
+	// existia). Só o caminho legado usa; sai no cutover para SQLite.
+	ModTime time.Time
+}
+
+// DefaultTitles retorna os títulos padrão das primeiras n colunas: as três
+// fixas A Fazer / Fazendo / Feito e, além delas, "Coluna 4".."Coluna 6".
+func DefaultTitles(n int) []string {
+	titles := []string{ColTodo, ColDoing, ColDone}
+	for i := len(titles); i < MaxColumns; i++ {
+		titles = append(titles, fmt.Sprintf("Coluna %d", i+1))
+	}
+	return titles[:n]
 }
 
 // Default retorna um quadro vazio com as três colunas fixas.
 func Default() *Board {
 	return &Board{Columns: []Column{
-		{Title: ColTodo, Cards: []string{}},
-		{Title: ColDoing, Cards: []string{}},
-		{Title: ColDone, Cards: []string{}},
+		{Title: ColTodo, Cards: []Card{}},
+		{Title: ColDoing, Cards: []Card{}},
+		{Title: ColDone, Cards: []Card{}},
 	}}
 }
 
-// Load lê o board de path. Arquivo inexistente não é erro: devolve Default()
-// (o arquivo só é criado no primeiro salvamento). JSON inválido ou schema
-// diferente do esperado é erro claro — o usuário edita esse arquivo na mão,
-// então corrompê-lo deve ser reportado, nunca ignorado.
+// ---- formato legado (JSON) ----
+
+// legacyColumn é o JSON antigo: cards como fatia de strings, sem estado de
+// conclusão. A importação converte para Card preservando a ordem.
+type legacyColumn struct {
+	Title string   `json:"title"`
+	Cards []string `json:"cards"`
+}
+
+func decodeLegacyColumns(data []byte) ([]Column, error) {
+	var legacy struct {
+		Columns []legacyColumn `json:"columns"`
+	}
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return nil, err
+	}
+	if len(legacy.Columns) == 0 {
+		return nil, errors.New("esperava ao menos 1 coluna, achei 0")
+	}
+	cols := make([]Column, 0, len(legacy.Columns))
+	seen := make(map[string]bool, len(legacy.Columns))
+	for i, lc := range legacy.Columns {
+		if lc.Title == "" {
+			return nil, fmt.Errorf("coluna %d sem título", i+1)
+		}
+		if seen[lc.Title] {
+			return nil, fmt.Errorf("título de coluna repetido %q", lc.Title)
+		}
+		seen[lc.Title] = true
+		cards := make([]Card, 0, len(lc.Cards))
+		for _, s := range lc.Cards {
+			cards = append(cards, Card{Title: s})
+		}
+		cols = append(cols, Column{Title: lc.Title, Cards: cards})
+	}
+	return cols, nil
+}
+
+func encodeLegacyColumns(cols []Column) []legacyColumn {
+	legacy := make([]legacyColumn, len(cols))
+	for i, c := range cols {
+		titles := make([]string, len(c.Cards))
+		for j, card := range c.Cards {
+			titles[j] = card.Title
+		}
+		legacy[i] = legacyColumn{Title: c.Title, Cards: titles}
+	}
+	return legacy
+}
+
+// Load lê o board legado de path. Arquivo inexistente não é erro: devolve
+// Default(). JSON inválido ou schema inesperado é erro claro.
 func Load(path string) (*Board, error) {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -71,47 +142,30 @@ func Load(path string) (*Board, error) {
 		return nil, fmt.Errorf("ler %s: %w", path, err)
 	}
 
-	var b Board
-	if err := json.Unmarshal(data, &b); err != nil {
+	cols, err := decodeLegacyColumns(data)
+	if err != nil {
 		return nil, fmt.Errorf("JSON inválido em %s: %w", path, err)
 	}
-	if len(b.Columns) == 0 {
-		return nil, fmt.Errorf("%s: esperava ao menos 1 coluna, achei 0", path)
-	}
-	seen := make(map[string]bool, len(b.Columns))
-	for i := range b.Columns {
-		title := b.Columns[i].Title
-		if title == "" {
-			return nil, fmt.Errorf("%s: coluna %d sem título", path, i+1)
-		}
-		if seen[title] {
-			return nil, fmt.Errorf("%s: título de coluna repetido %q", path, title)
-		}
-		seen[title] = true
-		if b.Columns[i].Cards == nil {
-			b.Columns[i].Cards = []string{}
-		}
-	}
+	b := &Board{Columns: cols}
 	b.ModTime = st.ModTime()
-	return &b, nil
+	return b, nil
 }
 
-// Save grava o board em path de forma atômica: escreve num temporário no
-// mesmo diretório, faz fsync e renomeia por cima. Assim, um crash no meio
-// da gravação nunca deixa board.json pela metade (o usuário edita esse
-// arquivo em outro editor também). Não toca b.ModTime.
+// Save grava o board no formato legado de forma atômica (temp + fsync +
+// rename). Cards concluídos não têm representação aqui: grava só os títulos.
 func Save(path string, b *Board) error {
-	data, err := json.MarshalIndent(b, "", "  ")
+	data, err := json.MarshalIndent(struct {
+		Columns []legacyColumn `json:"columns"`
+	}{Columns: encodeLegacyColumns(b.Columns)}, "", "  ")
 	if err != nil {
 		return err
 	}
 	return writeAtomic(path, append(data, '\n'))
 }
 
-// SaveIfUnchanged é o caminho normal de gravação: se o arquivo em disco
-// mudou desde o último load/save (outra instância ou editor gravou por cima),
-// guarda aquela versão em <path>.bak antes de sobrescrever.
-// Retorna conflicted=true quando o backup foi feito.
+// SaveIfUnchanged grava o legado; se o arquivo mudou desde a leitura (outra
+// instância ou editor), guarda a versão do disco em <path>.bak antes de
+// sobrescrever e reporta conflicted=true.
 func SaveIfUnchanged(path string, b *Board) (conflicted bool, err error) {
 	if st, err := os.Stat(path); err == nil {
 		if !b.ModTime.IsZero() && !st.ModTime().Equal(b.ModTime) {

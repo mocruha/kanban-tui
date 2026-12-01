@@ -48,7 +48,7 @@ func TestLoadValid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(b.Columns[2].Cards) != 2 || b.Columns[2].Cards[0] != "café" {
+	if len(b.Columns[2].Cards) != 2 || b.Columns[2].Cards[0].Title != "café" {
 		t.Errorf("coluna Feito incorreta: %#v", b.Columns[2].Cards)
 	}
 	if b.Columns[1].Cards == nil {
@@ -93,7 +93,7 @@ func TestLoadAcceptsVariableColumns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("4 colunas deveriam carregar: %v", err)
 	}
-	if len(b.Columns) != 4 || b.Columns[0].Title != "Backlog" || b.Columns[1].Cards[0] != "x" {
+	if len(b.Columns) != 4 || b.Columns[0].Title != "Backlog" || b.Columns[1].Cards[0].Title != "x" {
 		t.Errorf("colunas customizadas deveriam ser preservadas: %#v", b.Columns)
 	}
 }
@@ -101,7 +101,7 @@ func TestLoadAcceptsVariableColumns(t *testing.T) {
 func TestSaveRoundTrip(t *testing.T) {
 	p := t.TempDir() + "/sub/board.json"
 	b := Default()
-	b.Columns[0].Cards = append(b.Columns[0].Cards, "café ☕", "ir ao médico")
+	b.Columns[0].Cards = append(b.Columns[0].Cards, Card{Title: "café ☕"}, Card{Title: "ir ao médico"})
 	if err := Save(p, b); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
@@ -179,7 +179,7 @@ func TestLoadRejectsOversizedFile(t *testing.T) {
 func TestSaveIfUnchangedNoConflict(t *testing.T) {
 	p := t.TempDir() + "/board.json"
 	b := Default()
-	b.Columns[0].Cards = []string{"a"}
+	b.Columns[0].Cards = []Card{{Title: "a"}}
 	if err := Save(p, b); err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func TestSaveIfUnchangedNoConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	loaded.Columns[0].Cards = append(loaded.Columns[0].Cards, "b")
+	loaded.Columns[0].Cards = append(loaded.Columns[0].Cards, Card{Title: "b"})
 	conflicted, err := SaveIfUnchanged(p, loaded)
 	if err != nil || conflicted {
 		t.Fatalf("sem conflito: conflicted=%v err=%v", conflicted, err)
@@ -210,7 +210,7 @@ func TestSaveIfUnchangedBacksUpConflict(t *testing.T) {
 	}
 	// Outra instância (ou um editor) grava por cima depois da leitura.
 	other := Default()
-	other.Columns[1].Cards = []string{"da outra instância"}
+	other.Columns[1].Cards = []Card{{Title: "da outra instância"}}
 	if err := Save(p, other); err != nil {
 		t.Fatal(err)
 	}

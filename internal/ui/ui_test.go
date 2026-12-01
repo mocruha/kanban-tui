@@ -93,7 +93,9 @@ func TestWindowSizeMsg(t *testing.T) {
 func seededModel(t *testing.T, col0 ...string) Model {
 	t.Helper()
 	b := store.Default()
-	b.Columns[0].Cards = append(b.Columns[0].Cards, col0...)
+	for _, s := range col0 {
+		b.Columns[0].Cards = append(b.Columns[0].Cards, store.Card{Title: s})
+	}
 	return New(b, "/tmp/board-test.json")
 }
 
@@ -101,10 +103,10 @@ func TestMoveCardToColumn(t *testing.T) {
 	m := seededModel(t, "a", "b")
 	m = send(t, m, "down") // foca "b"
 	m = send(t, m, "2")    // move para Fazendo
-	if got := m.cards(0); len(got) != 1 || got[0] != "a" {
+	if got := m.cards(0); len(got) != 1 || got[0].Title != "a" {
 		t.Errorf("A Fazer deveria sobrar [a], obtive %#v", got)
 	}
-	if got := m.cards(1); len(got) != 1 || got[0] != "b" {
+	if got := m.cards(1); len(got) != 1 || got[0].Title != "b" {
 		t.Errorf("Fazendo deveria ter [b], obtive %#v", got)
 	}
 	if m.col != 1 || m.card != 0 {
@@ -118,7 +120,7 @@ func TestMoveCardToColumn(t *testing.T) {
 
 func TestAddCardByTyping(t *testing.T) {
 	m := send(t, newTestModel(), "n", "o", "i", "enter") // n abre input; digita "oi"
-	if got := m.cards(0); len(got) != 1 || got[0] != "oi" {
+	if got := m.cards(0); len(got) != 1 || got[0].Title != "oi" {
 		t.Errorf("novo card: queria [oi], obtive %#v", got)
 	}
 	if m.mode != modeBrowse {
@@ -163,7 +165,7 @@ func TestEnterOpensEditorWithPrefilledValue(t *testing.T) {
 func TestEditCancelledKeepsOriginal(t *testing.T) {
 	m := seededModel(t, "antigo")
 	m = send(t, m, "enter", "x", "y", "esc") // digita e cancela
-	if got := m.cards(0); len(got) != 1 || got[0] != "antigo" {
+	if got := m.cards(0); len(got) != 1 || got[0].Title != "antigo" {
 		t.Errorf("Esc na edição deveria preservar o título: %#v", got)
 	}
 }
@@ -173,7 +175,7 @@ func TestCommitEditReplacesInPlace(t *testing.T) {
 	m = send(t, m, "down", "down", "enter") // abre edição de "tres"
 	m.ti.SetValue("quatro")
 	m = send(t, m, "enter") // confirma
-	if got := m.cards(0); len(got) != 3 || got[2] != "quatro" {
+	if got := m.cards(0); len(got) != 3 || got[2].Title != "quatro" {
 		t.Errorf("edição in-place: queria [um dois quatro], obtive %#v", got)
 	}
 	if m.card != 2 {
@@ -186,7 +188,7 @@ func TestCommitNewAppendsAtEnd(t *testing.T) {
 	m = send(t, m, "n")
 	m.ti.SetValue("dois")
 	m = send(t, m, "enter")
-	if got := m.cards(0); len(got) != 2 || got[1] != "dois" || m.card != 1 {
+	if got := m.cards(0); len(got) != 2 || got[1].Title != "dois" || m.card != 1 {
 		t.Errorf("novo card vai p/ o fim com cursor: %#v cursor=(%d,%d)", got, m.col, m.card)
 	}
 }
@@ -202,13 +204,13 @@ func TestDeleteCard(t *testing.T) {
 		t.Fatalf("nada deveria ser apagado antes da confirmação: %#v", got)
 	}
 	m = send(t, m, "d") // confirma
-	if got := m.cards(0); len(got) != 2 || got[1] != "b" {
+	if got := m.cards(0); len(got) != 2 || got[1].Title != "b" {
 		t.Errorf("apagar 'c': queria [a b], obtive %#v", got)
 	}
 	if m.card != 1 {
 		t.Errorf("cursor deveria ter feito clamp p/ 1, obtive %d", m.card)
 	}
-	if len(m.undo) != 1 || m.undo[0].cards[0][2] != "c" {
+	if len(m.undo) != 1 || m.undo[0].cards[0][2].Title != "c" {
 		t.Errorf("undo deveria guardar o estado com 'c', obtive %#v", m.undo)
 	}
 }
@@ -236,7 +238,7 @@ func TestUndoRestoresInPlace(t *testing.T) {
 	m := seededModel(t, "a", "b", "c")
 	m = send(t, m, "down", "d", "d") // apaga "b"
 	m = send(t, m, "u")
-	if got := m.cards(0); len(got) != 3 || got[1] != "b" {
+	if got := m.cards(0); len(got) != 3 || got[1].Title != "b" {
 		t.Errorf("undo deveria reinserir 'b' no índice 1: %#v", got)
 	}
 	if m.col != 0 || m.card != 1 {
@@ -251,11 +253,11 @@ func TestUndoRestoresInPlace(t *testing.T) {
 func TestMoveIsUndoable(t *testing.T) {
 	m := seededModel(t, "a", "b")
 	m = send(t, m, "2") // move "a" para Fazendo
-	if got := m.cards(1); len(got) != 1 || got[0] != "a" {
+	if got := m.cards(1); len(got) != 1 || got[0].Title != "a" {
 		t.Fatalf("mover falhou: %#v", got)
 	}
 	m = send(t, m, "u")
-	if got := m.cards(0); len(got) != 2 || got[0] != "a" {
+	if got := m.cards(0); len(got) != 2 || got[0].Title != "a" {
 		t.Errorf("undo do mover deveria devolver 'a' ao topo: %#v", got)
 	}
 	if got := m.cards(1); len(got) != 0 {
@@ -273,19 +275,19 @@ func TestUndoStackLevels(t *testing.T) {
 	m = send(t, m, "enter")  // cria "c"
 	m = send(t, m, "d", "d") // apaga "c"
 	m = send(t, m, "2")      // move "b" p/ Fazendo
-	if got := m.cards(0); len(got) != 1 || got[0] != "a" || len(m.cards(1)) != 1 {
+	if got := m.cards(0); len(got) != 1 || got[0].Title != "a" || len(m.cards(1)) != 1 {
 		t.Fatalf("estado inesperado: %#v / %#v", got, m.cards(1))
 	}
 	m = send(t, m, "u", "u") // desfaz o move e o apagar
-	if got := m.cards(0); len(got) != 3 || got[1] != "b" || got[2] != "c" || len(m.cards(1)) != 0 {
+	if got := m.cards(0); len(got) != 3 || got[1].Title != "b" || got[2].Title != "c" || len(m.cards(1)) != 0 {
 		t.Errorf("2 undos deveriam restaurar [a b c] e esvaziar Fazendo: %#v / %#v", got, m.cards(1))
 	}
 	m = send(t, m, "u") // desfaz a criação de "c"
-	if got := m.cards(0); len(got) != 2 || got[1] != "b" {
+	if got := m.cards(0); len(got) != 2 || got[1].Title != "b" {
 		t.Errorf("3º undo deveria tirar 'c': %#v", got)
 	}
 	m = send(t, m, "ctrl+y") // refaz a criação de "c"
-	if got := m.cards(0); len(got) != 3 || got[2] != "c" {
+	if got := m.cards(0); len(got) != 3 || got[2].Title != "c" {
 		t.Errorf("redo deveria recriar 'c': %#v", got)
 	}
 }
@@ -352,7 +354,7 @@ func TestViewEditorVisible(t *testing.T) {
 func TestViewRuneSafeTruncation(t *testing.T) {
 	// "café" acentuado: truncamento por len() de bytes quebraria o "…".
 	b := store.Default()
-	b.Columns[0].Cards = []string{"café ☕ café ☕ café ☕ café ☕ café ☕ café ☕ café ☕ café ☕"}
+	b.Columns[0].Cards = []store.Card{{Title: "café ☕ café ☕ café ☕ café ☕ café ☕ café ☕ café ☕ café ☕"}}
 	m := New(b, "/tmp/x.json")
 	m.width = 42 // colunas estreitas -> forçar truncamento
 	view := m.View()
@@ -380,8 +382,8 @@ func TestTruncateCellWidth(t *testing.T) {
 
 func TestViewWideCharsFitColumns(t *testing.T) {
 	b := store.Default()
-	b.Columns[0].Cards = []string{"日本語のとても長いタイトル", "🎉 festa 🎉 festa 🎉"}
-	b.Columns[1].Cards = []string{"日本語"}
+	b.Columns[0].Cards = []store.Card{{Title: "日本語のとても長いタイトル"}, {Title: "🎉 festa 🎉 festa 🎉"}}
+	b.Columns[1].Cards = []store.Card{{Title: "日本語"}}
 	m := New(b, "/tmp/x.json")
 	m.width = 42
 	for _, line := range strings.Split(m.View(), "\n") {
@@ -423,14 +425,14 @@ func TestScrollKeepsFocusVisible(t *testing.T) {
 func TestReorderWithinColumn(t *testing.T) {
 	m := seededModel(t, "a", "b", "c")
 	m = send(t, m, "down", "J") // "b" desce
-	if got := m.cards(0); got[0] != "a" || got[1] != "c" || got[2] != "b" {
+	if got := m.cards(0); got[0].Title != "a" || got[1].Title != "c" || got[2].Title != "b" {
 		t.Errorf("J deveria descer 'b': %#v", got)
 	}
 	if m.card != 2 {
 		t.Errorf("cursor deveria acompanhar o card (2), obtive %d", m.card)
 	}
 	m = send(t, m, "K", "K", "K") // sobe até o topo e para
-	if got := m.cards(0); got[0] != "b" || got[1] != "a" || got[2] != "c" {
+	if got := m.cards(0); got[0].Title != "b" || got[1].Title != "a" || got[2].Title != "c" {
 		t.Errorf("K deveria subir 'b' ao topo (e parar lá): %#v", got)
 	}
 	if m.card != 0 || len(m.undo) != 3 {
@@ -440,32 +442,32 @@ func TestReorderWithinColumn(t *testing.T) {
 
 func TestMoveToColumnThenReorderKeepsRelativeOrder(t *testing.T) {
 	b := store.Default()
-	b.Columns[0].Cards = []string{"a", "b"}
-	b.Columns[1].Cards = []string{"x", "y", "z"}
+	b.Columns[0].Cards = []store.Card{{Title: "a"}, {Title: "b"}}
+	b.Columns[1].Cards = []store.Card{{Title: "x"}, {Title: "y"}, {Title: "z"}}
 	m := New(b, "/tmp/x.json")
 	m = send(t, m, "right", "down", "down") // "z" em Fazendo
 	m = send(t, m, "1")
-	if got := m.cards(0); len(got) != 3 || got[2] != "z" {
+	if got := m.cards(0); len(got) != 3 || got[2].Title != "z" {
 		t.Errorf("deveria anexar 'z' no fim de A Fazer: %#v", got)
 	}
 	if m.col != 0 || m.card != 2 {
 		t.Errorf("cursor deveria seguir p/ (0,2), obtive (%d,%d)", m.col, m.card)
 	}
-	if got := m.cards(1); len(got) != 2 || got[0] != "x" || got[1] != "y" {
+	if got := m.cards(1); len(got) != 2 || got[0].Title != "x" || got[1].Title != "y" {
 		t.Errorf("coluna de origem deveria manter ordem: %#v", got)
 	}
 }
 
 func TestFourColumnsSupported(t *testing.T) {
 	b := &store.Board{Columns: []store.Column{
-		{Title: "Backlog", Cards: []string{"a"}},
-		{Title: "A Fazer", Cards: []string{}},
-		{Title: "Fazendo", Cards: []string{}},
-		{Title: "Feito", Cards: []string{}},
+		{Title: "Backlog", Cards: []store.Card{{Title: "a"}}},
+		{Title: "A Fazer", Cards: []store.Card{}},
+		{Title: "Fazendo", Cards: []store.Card{}},
+		{Title: "Feito", Cards: []store.Card{}},
 	}}
 	m := New(b, "/tmp/x.json")
 	m = send(t, m, "4") // dígito 4 move "a" p/ a 4ª coluna
-	if got := m.cards(3); len(got) != 1 || got[0] != "a" {
+	if got := m.cards(3); len(got) != 1 || got[0].Title != "a" {
 		t.Errorf("dígito 4 deveria mover p/ a 4ª coluna: %#v", got)
 	}
 	if m.col != 3 {
