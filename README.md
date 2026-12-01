@@ -6,6 +6,10 @@ Feito embaixo), com os cards de cada coluna também empilhados, um por linha
 para o título caber por extenso. Salvos em JSON legível que você pode editar
 em qualquer editor.
 
+## Smoke dev-task
+
+Pipeline assíncrono validado em 2026-11-30.
+
 ## Instalação
     make install      # compila e instala em ~/local/bin/kanban
     make test         # testes (com -race)
