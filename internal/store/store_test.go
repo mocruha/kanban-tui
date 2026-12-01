@@ -223,8 +223,11 @@ func TestOpenImportsLegacyJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b.Columns[0].Cards[0].Title != "planejar" || b.Columns[1].Cards[1].Title != "café" || b.Columns[1].Cards[1].Done {
-		t.Errorf("cards importados errados: %#v %#v", b.Columns[0].Cards, b.Columns[1].Cards)
+	if len(b.Columns) != 3 ||
+		len(b.Columns[0].Cards) != 1 || b.Columns[0].Cards[0].Title != "planejar" ||
+		len(b.Columns[1].Cards) != 2 || b.Columns[1].Cards[1].Title != "café" || b.Columns[1].Cards[1].Done ||
+		len(b.Columns[2].Cards) != 0 {
+		t.Errorf("cards importados errados: %#v", b.Columns)
 	}
 	if _, err := os.Stat(jsonPath); !errors.Is(err, os.ErrNotExist) {
 		t.Error("board.json deveria ter sido renomeado")
@@ -249,6 +252,9 @@ func TestOpenLegacyRejectsTooManyColumns(t *testing.T) {
 	defer s.Close()
 	if s.LegacyImportErr == nil {
 		t.Fatal("7 colunas acima do limite deveria dar erro não-fatal")
+	}
+	if list, _ := s.ListBoards(); len(list) != 0 {
+		t.Errorf("importação rejeitada não pode deixar quadro: %#v", list)
 	}
 	if _, err := os.Stat(jsonPath); err != nil {
 		t.Error("JSON rejeitado deveria continuar intacto no lugar")
@@ -364,5 +370,32 @@ func TestOpenLegacyCommitSurvivesRenameFailure(t *testing.T) {
 	}
 	if _, err := os.Stat(jsonPath); err != nil {
 		t.Error("JSON sem rename deveria continuar no lugar (cópia conhecida)")
+	}
+}
+
+func TestOpenLegacyRejectsBlankOrDuplicateTitle(t *testing.T) {
+	for name, content := range map[string]string{
+		"em branco": `{"columns":[{"title":"   ","cards":[]}]}`,
+		"duplicado": `{"columns":[{"title":"A","cards":[]},{"title":" A ","cards":[]}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			jsonPath := filepath.Join(dir, "board.json")
+			writeLegacy(jsonPath, content)
+			s, err := Open(filepath.Join(dir, "kanban.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if s.LegacyImported || s.LegacyImportErr == nil {
+				t.Fatalf("deveria rejeitar título %s: imported=%v err=%v", name, s.LegacyImported, s.LegacyImportErr)
+			}
+			if list, _ := s.ListBoards(); len(list) != 0 {
+				t.Errorf("nada deveria ser inserido: %#v", list)
+			}
+			if _, err := os.Stat(jsonPath); err != nil {
+				t.Error("JSON rejeitado deveria continuar no lugar")
+			}
+		})
 	}
 }

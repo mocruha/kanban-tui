@@ -132,7 +132,7 @@ func run(dbPath string, args []string, columns int, columnsSet bool) error {
 	}
 	defer st.Close()
 	if st.LegacyImported {
-		fmt.Fprintln(os.Stderr, "board.json legado importado como o quadro \"board\" (o arquivo virou board.json.migrated)")
+		fmt.Fprintln(os.Stderr, "board.json legado importado como o quadro \"board\"")
 	}
 	if st.LegacyImportErr != nil {
 		fmt.Fprintln(os.Stderr, "aviso:", st.LegacyImportErr)

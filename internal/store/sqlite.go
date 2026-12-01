@@ -44,8 +44,9 @@ type BoardInfo struct {
 type Store struct {
 	db *sql.DB
 
-	// LegacyImported informa que o board.json legado foi importado na
-	// abertura (renomeado para board.json.migrated).
+	// LegacyImported informa que o board.json virou o quadro "board". Se o
+	// rename para .migrated falhou, o motivo está em LegacyImportErr e o
+	// original continua no lugar.
 	LegacyImported bool
 	// LegacyImportErr é o motivo de a importação não ter acontecido.
 	// Não-fatal: o app segue com o banco como está.
@@ -274,18 +275,19 @@ func decodeLegacyColumns(data []byte) ([]Column, error) {
 	cols := make([]Column, 0, len(legacy.Columns))
 	seen := make(map[string]bool, len(legacy.Columns))
 	for i, lc := range legacy.Columns {
-		if lc.Title == "" {
+		title := strings.TrimSpace(lc.Title)
+		if title == "" {
 			return nil, fmt.Errorf("coluna %d sem título", i+1)
 		}
-		if seen[lc.Title] {
-			return nil, fmt.Errorf("título de coluna repetido %q", lc.Title)
+		if seen[title] {
+			return nil, fmt.Errorf("título de coluna repetido %q", title)
 		}
-		seen[lc.Title] = true
+		seen[title] = true
 		cards := make([]Card, 0, len(lc.Cards))
 		for _, s := range lc.Cards {
 			cards = append(cards, Card{Title: s})
 		}
-		cols = append(cols, Column{Title: lc.Title, Cards: cards})
+		cols = append(cols, Column{Title: title, Cards: cards})
 	}
 	return cols, nil
 }
