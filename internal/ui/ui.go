@@ -22,6 +22,7 @@ const (
 	modeBrowse editMode = iota
 	modeNew
 	modeEdit
+	modeRenameColumn
 	modeConfirmDelete
 	modeHelp
 )
@@ -52,6 +53,7 @@ func SetSaveDst(dst func(SaveMsg)) {
 
 type snapshot struct {
 	cards     [][]store.Card // cópia dos cards de cada coluna (inclui Done)
+	titles    []string       // títulos das colunas (undo de rename)
 	col, card int
 }
 
@@ -65,6 +67,9 @@ type Model struct {
 	mode       editMode
 	editingIdx int // card em edição (índice); -1 quando é card novo
 	ti         textinput.Model
+	// editErr é a mensagem de rejeição do editor (ex.: renomear para um
+	// título já usado); esvazia ao fechar o editor.
+	editErr string
 
 	undo []snapshot
 	redo []snapshot
@@ -129,10 +134,12 @@ func (m *Model) clampCardIn(c int) {
 // snapshot copia o estado atual do quadro + cursor para a pilha de undo.
 func (m *Model) snapshot() snapshot {
 	cards := make([][]store.Card, len(m.Board.Columns))
+	titles := make([]string, len(m.Board.Columns))
 	for i, c := range m.Board.Columns {
 		cards[i] = append([]store.Card{}, c.Cards...)
+		titles[i] = c.Title
 	}
-	return snapshot{cards: cards, col: m.col, card: m.card}
+	return snapshot{cards: cards, titles: titles, col: m.col, card: m.card}
 }
 
 // pushUndo grava o estado ANTES da próxima alteração e limpa o redo.
@@ -149,6 +156,9 @@ func (m *Model) restore(s snapshot) {
 	for i := range m.Board.Columns {
 		if i < len(s.cards) {
 			m.Board.Columns[i].Cards = append([]store.Card{}, s.cards[i]...)
+			if s.titles != nil {
+				m.Board.Columns[i].Title = s.titles[i]
+			}
 		}
 	}
 	m.col = min(max(s.col, 0), len(m.Board.Columns)-1)
@@ -185,6 +195,7 @@ func (m *Model) redoStep() bool {
 // changed marca o quadro como sujo e pede a gravação.
 func (m Model) changed() (tea.Model, tea.Cmd) {
 	m.dirty = true
+	m.Changed = true
 	msg := SaveMsg{Board: m.Board}
 	if sink := saveDst.Load(); sink != nil {
 		(*sink)(msg)
@@ -281,8 +292,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// columnForDigit mapeia 1..n para colunas configuradas por índice fixo
-// (mesmo quadro com 4+ colunas editado à mão). Cor atual/vazia = no-op.
+// columnForDigit mapeia 1..6 para colunas configuradas por índice fixo.
+// Cor atual/vazia = no-op.
 func (m Model) columnForDigit(d byte) (int, bool) {
 	target := int(d - '1')
 	if target == m.col || target >= len(m.Board.Columns) || len(m.cards(m.col)) == 0 {
@@ -324,6 +335,21 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.mode = modeConfirmDelete
 		return m, nil
+	case "x": // conclui/devolve o card focado (toggle explícito por coluna)
+		c := &m.Board.Columns[m.col]
+		if len(c.Cards) == 0 {
+			return m, nil
+		}
+		m.pushUndo()
+		c.Cards[m.card].Done = !c.Cards[m.card].Done
+		return m.changed()
+	case "r":
+		m.mode = modeRenameColumn
+		m.ti.SetValue(m.Board.Columns[m.col].Title)
+		m.editErr = ""
+		m.ti.CursorEnd()
+		m.ti.Focus()
+		return m, nil
 	case "u", "ctrl+z":
 		if m.undoStep() {
 			return m.changed()
@@ -353,8 +379,8 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.ti.Focus()
 		return m, nil
 	}
-	// Dígitos 1..9 movem o card para a coluna correspondente; colunas acima
-	// da 9ª continuam acessíveis pelas setas ↑↓.
+	// Dígitos 1..6 movem o card para a coluna correspondente (limite do
+	// store). Colunas além da 6ª não existem; a navegação é ←→.
 	if s := msg.String(); len(s) == 1 && s[0] >= '1' && s[0] <= '9' {
 		target, ok := m.columnForDigit(s[0])
 		if !ok {
@@ -382,15 +408,16 @@ func (m Model) updateConfirmDelete(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m.changed()
 }
 
-// updateEditor trata teclas enquanto um título está sendo digitado.
-// Enter confirma (trim; vazio = descarta), Esc cancela sem tocar o board,
-// qualquer outra tecla vai para o textinput — por isso letras nunca
-// colidem com atalhos aqui (padrão da skill go-sqlite-tui-apps).
+// updateEditor trata teclas enquanto um título ou nome de coluna está sendo
+// digitado. Enter confirma (trim; vazio = descarta), Esc cancela sem tocar o
+// board, qualquer outra tecla vai para o textinput — por isso letras nunca
+// colidem com atalhos aqui.
 func (m Model) updateEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	closeEditor := func() Model {
 		m.ti.Blur()
 		m.mode = modeBrowse
 		m.editingIdx = -1
+		m.editErr = ""
 		return m
 	}
 	switch msg.String() {
@@ -398,6 +425,24 @@ func (m Model) updateEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return closeEditor(), nil
 	case "enter":
 		title := strings.TrimSpace(m.ti.Value())
+		if m.mode == modeRenameColumn {
+			col := &m.Board.Columns[m.col]
+			switch {
+			case title == "":
+				return closeEditor(), nil // sem título novo: só fecha
+			case title == col.Title:
+				return closeEditor(), nil // nada mudou: sem undo nem save
+			}
+			for i, c := range m.Board.Columns {
+				if i != m.col && c.Title == title {
+					m.editErr = "título já existe em outra coluna"
+					return m, nil // editor fica aberto
+				}
+			}
+			m.pushUndo()
+			col.Title = title
+			return closeEditor().changed()
+		}
 		c := &m.Board.Columns[m.col]
 		switch {
 		case title == "":
@@ -511,17 +556,21 @@ func (m Model) laneView(i, w, budget int) string {
 }
 
 // footer lista SÓ as teclas válidas agora (atalho morto treina o usuário a
-// ignorar a legenda — padrão da skill).
+// ignorar a legenda).
 func (m Model) footer() string {
 	w := max(m.width, 30)
 	if m.SaveErr != nil {
 		return warn.Render(truncate("FALHOU SALVAR: "+m.SaveErr.Error()+" — alterações não estão no disco", w))
 	}
 	switch m.mode {
-	case modeNew, modeEdit:
-		return dim.Render(truncate("Enter confirma · Esc cancela", w))
+	case modeNew, modeEdit, modeRenameColumn:
+		line := dim.Render(truncate("Enter confirma · Esc cancela", w))
+		if m.editErr != "" {
+			line += " " + warn.Render(truncate(m.editErr, w))
+		}
+		return line
 	case modeHelp:
-		help := "←→ coluna · ↑↓ card · Enter editar · n novo · d apagar (dd) · J/K reordenar"
+		help := "←→ coluna · ↑↓ card · Enter editar · n novo · d apagar (dd) · J/K reordenar · x concluir · r renomear coluna"
 		if n := len(m.Board.Columns); n > 1 {
 			help += fmt.Sprintf(" · 1-%d mover p/ coluna", n)
 		}
@@ -530,9 +579,9 @@ func (m Model) footer() string {
 	case modeConfirmDelete:
 		return confirmStyleB.Render(truncate(fmt.Sprintf("Apagar %q? d confirma · qualquer outra tecla cancela", truncate(m.cards(m.col)[m.card].Title, 40)), w))
 	}
-	parts := []string{"←→ coluna", "↑↓ card", "n novo", "q sair"}
+	parts := []string{"←→ coluna", "↑↓ card", "n novo", "r renomear", "q sair"}
 	if len(m.cards(m.col)) > 0 {
-		parts = append([]string{"Enter editar", "d apagar", "J/K mover dentro"}, parts...)
+		parts = append([]string{"Enter editar", "d apagar", "x concluir", "J/K mover dentro"}, parts...)
 	}
 	if m.undo != nil && len(m.undo) > 0 {
 		parts = append(parts, "u desfazer")

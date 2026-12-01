@@ -3,6 +3,7 @@ package ui
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -529,5 +530,133 @@ func TestNoOpActionsDoNotSave(t *testing.T) {
 		t.Error("mover deveria pedir save")
 	} else if save, ok := cmd().(SaveMsg); !ok || save.Board != m.Board {
 		t.Errorf("comando de save deveria emitir ui.SaveMsg do quadro atual, obtive %#v", cmd())
+	}
+}
+
+func TestRenameColumn(t *testing.T) {
+	m := seededModel(t, "a")
+	m = send(t, m, "r")
+	if m.mode != modeRenameColumn {
+		t.Fatalf("r deveria abrir renomear, modo=%d", m.mode)
+	}
+	if m.ti.Value() != "A Fazer" {
+		t.Errorf("input pré-carregado: obtive %q", m.ti.Value())
+	}
+	m.ti.SetValue("Backlog")
+	m = send(t, m, "enter")
+	if m.Board.Columns[0].Title != "Backlog" {
+		t.Errorf("rename deveria commits: %q", m.Board.Columns[0].Title)
+	}
+	if m.mode != modeBrowse {
+		t.Errorf("enter deveria fechar o editor, modo=%d", m.mode)
+	}
+	if !strings.Contains(m.View(), "Backlog (1)") {
+		t.Errorf("View deveria mostrar o título novo:\n%s", m.View())
+	}
+
+	m = send(t, m, "u") // undo restaura o título
+	if m.Board.Columns[0].Title != "A Fazer" {
+		t.Errorf("undo do rename: queria 'A Fazer', obtive %q", m.Board.Columns[0].Title)
+	}
+
+	// duplicado: editor fica aberto com erro, nada muda
+	m = send(t, m, "right") // coluna 1 (Fazendo)
+	m = send(t, m, "r")
+	m.ti.SetValue("A Fazer")
+	m = send(t, m, "enter")
+	if m.mode != modeRenameColumn {
+		t.Errorf("duplicado deveria manter o editor aberto, modo=%d", m.mode)
+	}
+	if m.editErr == "" {
+		t.Error("duplicado deveria setar editErr")
+	}
+	if m.Board.Columns[1].Title != "Fazendo" {
+		t.Errorf("duplicado não deveria renomear: %q", m.Board.Columns[1].Title)
+	}
+	if !strings.Contains(m.View(), "título já existe") {
+		t.Error("footer do editor deveria mostrar o erro")
+	}
+	m = send(t, m, "esc") // cancela limpo
+	if m.editErr != "" || m.mode != modeBrowse {
+		t.Error("esc deveria fechar limpando editErr")
+	}
+
+	// vazio: fecha sem alterar e sem undo
+	m = send(t, m, "r")
+	m.ti.SetValue("")
+	before := len(m.undo)
+	m = send(t, m, "enter")
+	if m.Board.Columns[1].Title != "Fazendo" {
+		t.Error("título vazio não deveria renomear")
+	}
+	if len(m.undo) != before {
+		t.Error("título vazio não deveria gerar undo")
+	}
+	if m.mode != modeBrowse {
+		t.Error("vazio deveria fechar o editor")
+	}
+
+	// igual: nada mudou → sem undo nem save
+	m = send(t, m, "r")
+	m.ti.SetValue("Fazendo")
+	if _, cmd := m.Update(k("enter")); cmd != nil {
+		t.Error("rename para o mesmo título não deveria pedir save")
+	}
+}
+
+func TestToggleDonePersistsAndUndo(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "kanban.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	b, err := st.CreateBoard("p", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Columns[0].Cards = []store.Card{{Title: "a"}}
+	m := New(b)
+
+	m = send(t, m, "x") // conclui
+	if !m.Board.Columns[0].Cards[0].Done {
+		t.Fatal("x deveria marcar Done")
+	}
+	if !m.Changed {
+		t.Error("toggle deveria marcar Changed")
+	}
+	if err := st.SaveBoard(m.Board); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.LoadBoard(b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Columns[0].Cards[0].Done {
+		t.Error("done deveria sobreviver a save+load")
+	}
+
+	m = send(t, m, "x") // devolve
+	if m.Board.Columns[0].Cards[0].Done {
+		t.Error("segundo x deveria desmarcar")
+	}
+	m = send(t, m, "x", "x") // marca de novo
+	m = send(t, m, "u")      // undo do último toggle → volta a true? pushUndo antes do toggle: u restaura estado com Done=true...
+	if m.Board.Columns[0].Cards[0].Done != true {
+		t.Error("undo do toggle deveria restaurar o estado anterior (Done=true)")
+	}
+	m = send(t, m, "u") // desfaz o primeiro toggle da sequência (Done=false→...=false)
+	if m.Board.Columns[0].Cards[0].Done {
+		t.Error("undo adicional deveria devolver Done=false")
+	}
+	m = send(t, m, "ctrl+y") // redo
+	if !m.Board.Columns[0].Cards[0].Done {
+		t.Error("redo deveria refazer o toggle")
+	}
+
+	// coluna vazia: no-op sem save
+	m2 := New(b)
+	m2 = send(t, m2, "right")
+	if _, cmd := m2.Update(k("x")); cmd != nil {
+		t.Error("x em coluna vazia não deveria pedir save")
 	}
 }
