@@ -233,3 +233,173 @@ func TestSaveIfUnchangedBacksUpConflict(t *testing.T) {
 		t.Error("o arquivo principal deveria conter a versão salva pela nossa instância")
 	}
 }
+
+// ---- SQLite ----
+
+func openTemp(t *testing.T) *Store {
+	t.Helper()
+	s, _ := openTempP(t)
+	return s
+}
+
+func openTempP(t *testing.T) (*Store, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "kanban.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s, path
+}
+
+func TestCreateAndLoadBoard(t *testing.T) {
+	s := openTemp(t)
+	b, err := s.CreateBoard("teste", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.ID == 0 || b.Name != "teste" {
+		t.Fatalf("board mal povoado: %+v", b)
+	}
+	want := []string{"A Fazer", "Fazendo", "Feito", "Coluna 4"}
+	if len(b.Columns) != 4 {
+		t.Fatalf("queria 4 colunas, obtive %d", len(b.Columns))
+	}
+	for i, w := range want {
+		if b.Columns[i].Title != w {
+			t.Errorf("coluna %d: queria %q, obtive %q", i, w, b.Columns[i].Title)
+		}
+		if b.Columns[i].Cards == nil {
+			t.Errorf("coluna %d: Cards deveria ser não-nil", i)
+		}
+	}
+}
+
+func TestBoardRoundTripKeepsOrderAndDone(t *testing.T) {
+	s, path := openTempP(t)
+	b, err := s.CreateBoard("rt", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Columns[0].Cards = []Card{{Title: "um"}, {Title: "dois", Done: true}, {Title: "café ☕"}}
+	b.Columns[2].Cards = []Card{{Title: "feito?", Done: true}}
+	if err := s.SaveBoard(b); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LoadBoard(b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Columns[0].Cards) != 3 ||
+		got.Columns[0].Cards[1].Title != "dois" || !got.Columns[0].Cards[1].Done ||
+		got.Columns[0].Cards[2].Title != "café ☕" || got.Columns[0].Cards[0].Done {
+		t.Errorf("round-trip divergiu: %#v", got.Columns[0].Cards)
+	}
+	if len(got.Columns[2].Cards) != 1 || !got.Columns[2].Cards[0].Done {
+		t.Errorf("done não persistiu na 3ª coluna: %#v", got.Columns[2].Cards)
+	}
+	if got.Name != "rt" {
+		t.Errorf("nome: queria rt, obtive %q", got.Name)
+	}
+	// Re-Open: dados sobrevivem ao fechamento do banco.
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	again, err := s2.LoadBoard(b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again.Columns[0].Cards) != 3 || !again.Columns[0].Cards[1].Done {
+		t.Errorf("re-Open divergiu: %#v", again.Columns[0].Cards)
+	}
+}
+
+func TestSaveBoardReplaces(t *testing.T) {
+	s := openTemp(t)
+	b, _ := s.CreateBoard("sub", 3)
+	b.Columns[0].Cards = []Card{{Title: "a"}, {Title: "b"}, {Title: "c"}}
+	if err := s.SaveBoard(b); err != nil {
+		t.Fatal(err)
+	}
+	b.Columns[0].Cards = []Card{{Title: "z"}}
+	if err := s.SaveBoard(b); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LoadBoard(b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Columns[0].Cards) != 1 || got.Columns[0].Cards[0].Title != "z" {
+		t.Errorf("save deveria substituir os cards: %#v", got.Columns[0].Cards)
+	}
+}
+
+func TestListBoards(t *testing.T) {
+	s := openTemp(t)
+	first, err := s.CreateBoard("alpha", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateBoard("beta", 2); err != nil {
+		t.Fatal(err)
+	}
+	list, err := s.ListBoards()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].Name != "alpha" || list[1].Name != "beta" {
+		t.Fatalf("listagem errada: %#v", list)
+	}
+	if list[0].ID != first.ID {
+		t.Errorf("id do primeiro: queria %d, obtive %d", first.ID, list[0].ID)
+	}
+}
+
+func TestCreateBoardValidation(t *testing.T) {
+	s := openTemp(t)
+	if _, err := s.CreateBoard("  ", 3); err == nil {
+		t.Error("nome vazio deveria dar erro")
+	}
+	if _, err := s.CreateBoard("ok", 0); err == nil {
+		t.Error("0 colunas deveria dar erro")
+	}
+	if _, err := s.CreateBoard("ok", MaxColumns+1); err == nil {
+		t.Errorf("%d colunas deveria dar erro", MaxColumns+1)
+	}
+	if _, err := s.CreateBoard("ok", 1); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.CreateBoard("ok", 3)
+	if err == nil || !strings.Contains(err.Error(), "já existe") {
+		t.Errorf("nome duplicado: queria erro claro, obtive %v", err)
+	}
+	n, err := s.ListBoards()
+	if err != nil || len(n) != 1 {
+		t.Errorf("tentativas inválidas não devem criar quadros: %#v err=%v", n, err)
+	}
+}
+
+func TestSaveBoardValidation(t *testing.T) {
+	s := openTemp(t)
+	b, _ := s.CreateBoard("val", 2)
+	b.Columns[0].Title = ""
+	if err := s.SaveBoard(b); err == nil {
+		t.Error("título vazio deveria dar erro")
+	}
+	b.Columns[0].Title = b.Columns[1].Title // duplicado
+	if err := s.SaveBoard(b); err == nil {
+		t.Error("título repetido deveria dar erro")
+	}
+}
+
+func TestDefaultTitles(t *testing.T) {
+	if got := DefaultTitles(4); len(got) != 4 || got[3] != "Coluna 4" {
+		t.Errorf("DefaultTitles(4) = %#v", got)
+	}
+	if got := DefaultTitles(6); len(got) != 6 || got[5] != "Coluna 6" {
+		t.Errorf("DefaultTitles(6) = %#v", got)
+	}
+}
