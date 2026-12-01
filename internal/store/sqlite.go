@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,9 @@ import (
 	sqlitepkg "modernc.org/sqlite" // driver "sqlite" puro Go, sem cgo
 	sqlite3 "modernc.org/sqlite/lib"
 )
+
+// maxLegacySize limita o board.json aceito na importação.
+const maxLegacySize = 10 << 20 // 10 MiB
 
 const schema = `
 CREATE TABLE IF NOT EXISTS boards (
@@ -103,12 +107,12 @@ func (s *Store) importLegacyFile(jsonPath string) error {
 		return fmt.Errorf("importar %s: %w", jsonPath, err)
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, MaxFileSize+1))
+	data, err := io.ReadAll(io.LimitReader(f, maxLegacySize+1))
 	if err != nil {
 		return fmt.Errorf("importar %s: %w", jsonPath, err)
 	}
-	if len(data) > MaxFileSize {
-		return fmt.Errorf("importar %s: arquivo grande demais (%d bytes, limite %d)", jsonPath, len(data), MaxFileSize)
+	if len(data) > maxLegacySize {
+		return fmt.Errorf("importar %s: arquivo grande demais (%d bytes, limite %d)", jsonPath, len(data), maxLegacySize)
 	}
 	cols, err := decodeLegacyColumns(data)
 	if err != nil {
@@ -242,6 +246,42 @@ func emptyBoard(titles []string) []Column {
 		cols[i] = Column{Title: t, Cards: []Card{}}
 	}
 	return cols
+}
+
+// legacyColumn é o board.json antigo: cards como fatia de strings, sem
+// estado de conclusão. A importação decodifica e converte para Card.
+type legacyColumn struct {
+	Title string   `json:"title"`
+	Cards []string `json:"cards"`
+}
+
+func decodeLegacyColumns(data []byte) ([]Column, error) {
+	var legacy struct {
+		Columns []legacyColumn `json:"columns"`
+	}
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return nil, err
+	}
+	if len(legacy.Columns) == 0 {
+		return nil, errors.New("esperava ao menos 1 coluna, achei 0")
+	}
+	cols := make([]Column, 0, len(legacy.Columns))
+	seen := make(map[string]bool, len(legacy.Columns))
+	for i, lc := range legacy.Columns {
+		if lc.Title == "" {
+			return nil, fmt.Errorf("coluna %d sem título", i+1)
+		}
+		if seen[lc.Title] {
+			return nil, fmt.Errorf("título de coluna repetido %q", lc.Title)
+		}
+		seen[lc.Title] = true
+		cards := make([]Card, 0, len(lc.Cards))
+		for _, s := range lc.Cards {
+			cards = append(cards, Card{Title: s})
+		}
+		cols = append(cols, Column{Title: lc.Title, Cards: cards})
+	}
+	return cols, nil
 }
 
 // LoadBoard lê o quadro id com colunas e cards na ordem gravada.

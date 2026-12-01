@@ -29,11 +29,10 @@ const (
 // maxUndo limita a pilha de desfazer; cada entrada é um snapshot do quadro.
 const maxUndo = 50
 
-// SaveMsg é emitido quando o board mudou e precisa ser gravado em Path.
-// Quem roda o programa (main ou teste) decide como/ser gravar.
+// SaveMsg é emitido quando o board mudou e precisa ser gravado. Quem roda o
+// programa (main ou teste) decide como gravar.
 type SaveMsg struct {
 	Board *store.Board
-	Path  string
 }
 
 // saveDst recebe cada SaveMsg direto do Update — o Bubble Tea 1.3 não expõe
@@ -58,7 +57,6 @@ type snapshot struct {
 
 type Model struct {
 	Board *store.Board
-	Path  string
 
 	col    int   // coluna selecionada, 0..len(Columns)-1
 	card   int   // índice do card focado dentro da coluna
@@ -75,31 +73,26 @@ type Model struct {
 	// de gravação reportado de volta pelo main (via SaveResultMsg).
 	dirty bool
 	// Changed fica true desde a primeira alteração da sessão. Serve para
-	// detectar gravações fora de ordem (a alteração mais recente pode ter
-	// sido gravada antes de uma anterior, que "vence" e deixa o disco velho).
+	// o main detectar que o estado final ainda precisa de gravação.
 	Changed bool
 	SaveErr error
-	// BackedUp avisa que o último save encontrou o arquivo alterado por
-	// outra instância e guardou aquela versão em board.json.bak.
-	BackedUp bool
 
 	width       int
 	visibleRows int // linhas disponíveis p/ o quadro (sem cabeçalho/rodapé)
 }
 
-// SaveResultMsg devolve ao Model o desfecho de uma gravação (erro ou conflito).
+// SaveResultMsg devolve ao Model o desfecho de uma gravação.
 type SaveResultMsg struct {
-	Err        error
-	Conflicted bool
+	Err error
 }
 
-func New(board *store.Board, path string) Model {
+func New(board *store.Board) Model {
 	ti := textinput.New()
 	ti.CharLimit = 120
 	ti.Prompt = "" // o textinput já traz "> " de fábrica; aqui não queremos prompt
 	return Model{
-		Board: board, Path: path,
-		mode: modeBrowse, editingIdx: -1,
+		Board: board,
+		mode:  modeBrowse, editingIdx: -1,
 		scroll:      make([]int, len(board.Columns)),
 		ti:          ti,
 		width:       80,
@@ -192,7 +185,7 @@ func (m *Model) redoStep() bool {
 // changed marca o quadro como sujo e pede a gravação.
 func (m Model) changed() (tea.Model, tea.Cmd) {
 	m.dirty = true
-	msg := SaveMsg{Board: m.Board, Path: m.Path}
+	msg := SaveMsg{Board: m.Board}
 	if sink := saveDst.Load(); sink != nil {
 		(*sink)(msg)
 	}
@@ -263,7 +256,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.SaveErr = msg.Err
 		if msg.Err == nil {
 			m.dirty = false
-			m.BackedUp = m.BackedUp || msg.Conflicted
 		}
 		return m, nil
 
@@ -555,9 +547,6 @@ func (m Model) footer() string {
 	if m.dirty {
 		line += " " + warn.Render("• alteração não gravada")
 	}
-	if m.BackedUp {
-		line += " " + warn.Render("• versão anterior em "+m.Path+".bak")
-	}
 	return line
 }
 
@@ -572,6 +561,6 @@ func (m Model) View() string {
 		lanes[i] = m.laneView(i, w, budget)
 	}
 	board := strings.Join(lanes, "\n")
-	head := truncate(fmt.Sprintf("kanban · %s · ? ajuda", m.Path), w)
+	head := truncate(fmt.Sprintf("kanban · %s · ? ajuda", m.Board.Name), w)
 	return head + "\n\n" + board + "\n\n" + m.footer() + "\n"
 }

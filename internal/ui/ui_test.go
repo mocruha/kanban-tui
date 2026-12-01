@@ -55,7 +55,7 @@ func send(t *testing.T, m Model, keys ...string) Model {
 }
 
 func newTestModel() Model {
-	return New(store.Default(), "/tmp/board-test.json")
+	return New(store.Default())
 }
 
 func TestNavigationArrows(t *testing.T) {
@@ -96,7 +96,7 @@ func seededModel(t *testing.T, col0 ...string) Model {
 	for _, s := range col0 {
 		b.Columns[0].Cards = append(b.Columns[0].Cards, store.Card{Title: s})
 	}
-	return New(b, "/tmp/board-test.json")
+	return New(b)
 }
 
 func TestMoveCardToColumn(t *testing.T) {
@@ -355,7 +355,7 @@ func TestViewRuneSafeTruncation(t *testing.T) {
 	// "café" acentuado: truncamento por len() de bytes quebraria o "…".
 	b := store.Default()
 	b.Columns[0].Cards = []store.Card{{Title: "café ☕ café ☕ café ☕ café ☕ café ☕ café ☕ café ☕ café ☕"}}
-	m := New(b, "/tmp/x.json")
+	m := New(b)
 	m.width = 42 // colunas estreitas -> forçar truncamento
 	view := m.View()
 	if !strings.Contains(view, "café") || !strings.Contains(view, "…") {
@@ -384,7 +384,7 @@ func TestViewWideCharsFitColumns(t *testing.T) {
 	b := store.Default()
 	b.Columns[0].Cards = []store.Card{{Title: "日本語のとても長いタイトル"}, {Title: "🎉 festa 🎉 festa 🎉"}}
 	b.Columns[1].Cards = []store.Card{{Title: "日本語"}}
-	m := New(b, "/tmp/x.json")
+	m := New(b)
 	m.width = 42
 	for _, line := range strings.Split(m.View(), "\n") {
 		if w := runewidth.StringWidth(line); w > 44 {
@@ -444,7 +444,7 @@ func TestMoveToColumnThenReorderKeepsRelativeOrder(t *testing.T) {
 	b := store.Default()
 	b.Columns[0].Cards = []store.Card{{Title: "a"}, {Title: "b"}}
 	b.Columns[1].Cards = []store.Card{{Title: "x"}, {Title: "y"}, {Title: "z"}}
-	m := New(b, "/tmp/x.json")
+	m := New(b)
 	m = send(t, m, "right", "down", "down") // "z" em Fazendo
 	m = send(t, m, "1")
 	if got := m.cards(0); len(got) != 3 || got[2].Title != "z" {
@@ -465,7 +465,7 @@ func TestFourColumnsSupported(t *testing.T) {
 		{Title: "Fazendo", Cards: []store.Card{}},
 		{Title: "Feito", Cards: []store.Card{}},
 	}}
-	m := New(b, "/tmp/x.json")
+	m := New(b)
 	m = send(t, m, "4") // dígito 4 move "a" p/ a 4ª coluna
 	if got := m.cards(3); len(got) != 1 || got[0].Title != "a" {
 		t.Errorf("dígito 4 deveria mover p/ a 4ª coluna: %#v", got)
@@ -527,7 +527,7 @@ func TestNoOpActionsDoNotSave(t *testing.T) {
 	}
 	if _, cmd := m.Update(k("2")); cmd == nil {
 		t.Error("mover deveria pedir save")
-	} else if save, ok := cmd().(SaveMsg); !ok || save.Path != m.Path || save.Board != m.Board {
+	} else if save, ok := cmd().(SaveMsg); !ok || save.Board != m.Board {
 		t.Errorf("comando de save deveria emitir ui.SaveMsg do quadro atual, obtive %#v", cmd())
 	}
 }
