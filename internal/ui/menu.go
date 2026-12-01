@@ -189,8 +189,8 @@ func (m MenuModel) create(columns int) (tea.Model, tea.Cmd) {
 
 var (
 	menuPanel   = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 1)
-	menuTitle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("205"))
-	menuItemSel = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("212"))
+	menuTitle   = lipgloss.NewStyle().Bold(true).Foreground(brandColor)
+	menuItemSel = lipgloss.NewStyle().Bold(true).Foreground(brandColor)
 )
 
 func (m MenuModel) View() string {

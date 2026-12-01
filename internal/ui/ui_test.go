@@ -9,6 +9,8 @@ import (
 	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/lucasb-eyer/go-colorful"
 	"github.com/mattn/go-runewidth"
 
 	"kanban/internal/store"
@@ -828,5 +830,58 @@ func TestMouseIgnoredOutsideBrowse(t *testing.T) {
 	m = cur.(Model)
 	if cmd != nil || m.drag != nil || m.col != 0 {
 		t.Error("mouse deveria ser ignorado no editor")
+	}
+}
+
+func TestColumnRamp(t *testing.T) {
+	for _, n := range []int{1, 3, 6} {
+		ramp := columnRamp(n)
+		if len(ramp) != n {
+			t.Fatalf("n=%d: len(ramp)=%d", n, len(ramp))
+		}
+		var prevL float64 = -1
+		for i, c := range ramp {
+			col, err := colorful.Hex(string(c))
+			if err != nil {
+				t.Fatalf("ramp[%d] não é hex válido: %q", i, c)
+			}
+			l, _, _ := col.Lab()
+			if l > prevL+1e-9 && i > 0 {
+				t.Errorf("luminância deveria decrescer com o fluxo: ramp[%d] L=%.2f > ramp[%d] L=%.2f", i, l, i-1, prevL)
+			}
+			prevL = l
+		}
+	}
+	first := columnRamp(3)[0]
+	last := columnRamp(3)[2]
+	if first == last {
+		t.Error("ramp de 3 colunas deveria ter cores distintas")
+	}
+}
+
+func TestTruncateANSIAware(t *testing.T) {
+	// entrada estilizada que precisa de corte: a saída cabe na largura e não
+	// vaza SGR pela metade (ansi.Truncate remove os escapes ao cortar).
+	styled := cardDone.Render("concluído comprido")
+	got := truncate(styled, 10)
+	if w := ansi.StringWidth(got); w > 10 {
+		t.Errorf("truncate ANSI: %q tem %d células", got, w)
+	}
+	// estilizado que cabe passa intacto (runewidth cortaria por bytes de escape).
+	short := cardDone.Render("ok")
+	if truncate(short, 10) != short {
+		t.Errorf("truncate não deveria tocar em texto que cabe: %q", truncate(short, 10))
+	}
+}
+
+func TestViewDoneCardKeepsWidth(t *testing.T) {
+	b := store.Default()
+	b.Columns[0].Cards = []store.Card{{Title: "um título bem comprido para cortar", Done: true}}
+	m := New(b)
+	m.width = 40
+	for _, line := range strings.Split(m.View(), "\n") {
+		if w := ansi.StringWidth(line); w > 42 {
+			t.Errorf("linha com %d células (limite 42): %q", w, line)
+		}
 	}
 }

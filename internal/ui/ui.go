@@ -11,7 +11,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"github.com/mattn/go-runewidth"
+	"github.com/charmbracelet/x/ansi"
 
 	"kanban/internal/store"
 )
@@ -87,6 +87,9 @@ type Model struct {
 
 	width       int
 	visibleRows int // linhas disponíveis p/ o quadro (sem cabeçalho/rodapé)
+
+	// ramp: cor sequencial (clara→escura) de cada lane, indexada por coluna.
+	ramp []lipgloss.Color
 }
 
 // SaveResultMsg devolve ao Model o desfecho de uma gravação.
@@ -102,6 +105,7 @@ func New(board *store.Board) Model {
 		Board: board,
 		mode:  modeBrowse, editingIdx: -1,
 		scroll:      make([]int, len(board.Columns)),
+		ramp:        columnRamp(len(board.Columns)),
 		ti:          ti,
 		width:       80,
 		visibleRows: 18,
@@ -646,28 +650,29 @@ func (m Model) updateEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 // ---- estilos ----
 var (
-	colInactive   = lipgloss.NewStyle().Border(lipgloss.NormalBorder()).Padding(0, 1)
-	colActive     = colInactive.BorderForeground(lipgloss.Color("205"))
-	dragOverStyle = colInactive.Border(lipgloss.ThickBorder()).BorderForeground(lipgloss.Color("214"))
-	header        = lipgloss.NewStyle().Bold(true)
-	cardFocused   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("212"))
-	dim           = lipgloss.NewStyle().Faint(true)
-	warn          = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
-	confirmStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
-	confirmStyleB = confirmStyle.Bold(true)
+	dragOverStyle = lipgloss.NewStyle().
+			Border(lipgloss.ThickBorder()).
+			BorderForeground(lipgloss.Color("#e9c46a")). // accent quente: alvo do arrasto, distinto do ramp frio
+			Padding(0, 1)
+	brand    = lipgloss.NewStyle().Bold(true).Foreground(brandColor)
+	cardDone = lipgloss.NewStyle().Strikethrough(true).StrikethroughSpaces(true).Faint(true)
+	dim      = lipgloss.NewStyle().Faint(true)
+	warn     = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	confirm  = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
+	confirmB = confirm.Bold(true)
 )
 
-// truncate corta pela LARGURA EM CÉLULAS (acentos pt-BR ocupam 1, emoji/CJK
-// 2) — len() de bytes desalinha a coluna inteira e runes ainda estouram em
-// caracteres largos.
+// truncate corta pela LARGURA EM CÉLULAS, ANSI-aware: títulos chegam
+// estilizados (strike, cor do ramp) e runewidth contaria bytes de escape —
+// a coluna inteira desalinharia. Acentos pt-BR ocupam 1, emoji/CJK 2.
 func truncate(s string, w int) string {
 	if w <= 0 {
 		return ""
 	}
-	if runewidth.StringWidth(s) <= w {
+	if ansi.StringWidth(s) <= w {
 		return s
 	}
-	return runewidth.Truncate(s, w, "…")
+	return ansi.Truncate(s, w, "…")
 }
 
 // window devolve [top, top+n) que contenha idx, dentro de [0, total).
@@ -689,8 +694,11 @@ func (m Model) laneView(i, w, budget int) string {
 	col := m.Board.Columns[i]
 	active := i == m.col && (m.mode == modeBrowse || m.mode == modeConfirmDelete)
 	content := w - 4
+	laneCol := m.laneColor(i)
+	headStyle := lipgloss.NewStyle().Bold(true).Foreground(laneCol)
+	focusStyle := lipgloss.NewStyle().Bold(true).Foreground(laneCol)
 
-	lines := []string{header.Render(truncate(fmt.Sprintf("%s (%d)", col.Title, len(col.Cards)), content))}
+	lines := []string{headStyle.Render(truncate(fmt.Sprintf("%s (%d)", col.Title, len(col.Cards)), content))}
 	switch {
 	case m.mode != modeBrowse && i == m.col:
 		m.ti.Width = max(content-3, 1)
@@ -702,12 +710,16 @@ func (m Model) laneView(i, w, budget int) string {
 		// hit-test do mouse usa).
 		top, shown, _ := m.laneBody(i, budget)
 		for j := top; j < top+shown; j++ {
-			txt := truncate(col.Cards[j].Title, content-3) // " ▸ " custa 3 células
+			card := col.Cards[j]
+			txt := truncate(card.Title, content-3) // " ▸ " custa 3 células
+			if card.Done {
+				txt = cardDone.Render(txt) // strike + dim: "concluído"
+			}
 			switch {
 			case active && j == m.card && m.drag != nil:
 				lines = append(lines, dim.Render(" ▸ "+txt)) // origem do arrasto
 			case active && j == m.card:
-				lines = append(lines, cardFocused.Render(" ▸ "+txt))
+				lines = append(lines, focusStyle.Render(" ▸ "+txt))
 			default:
 				lines = append(lines, "   "+txt) // mesmo prefixo de 3 células do foco
 			}
@@ -717,10 +729,7 @@ func (m Model) laneView(i, w, budget int) string {
 		}
 	}
 
-	style := colInactive
-	if active {
-		style = colActive
-	}
+	style := m.laneStyle(i, active)
 	if m.drag != nil && m.drag.overCol == i && !active {
 		style = dragOverStyle // lane alvo do arrasto
 	}
@@ -749,7 +758,7 @@ func (m Model) footer() string {
 		help += " · u desfazer · Ctrl+Y refazer · ? fechar"
 		return dim.Render(truncate(help, w))
 	case modeConfirmDelete:
-		return confirmStyleB.Render(truncate(fmt.Sprintf("Apagar %q? d confirma · qualquer outra tecla cancela", truncate(m.cards(m.col)[m.card].Title, 40)), w))
+		return confirmB.Render(truncate(fmt.Sprintf("Apagar %q? d confirma · qualquer outra tecla cancela", truncate(m.cards(m.col)[m.card].Title, 40)), w))
 	}
 	parts := []string{"←→ coluna", "↑↓ card", "n novo", "r renomear", "q sair"}
 	if len(m.cards(m.col)) > 0 {
@@ -780,6 +789,7 @@ func (m Model) View() string {
 		lanes[i] = m.laneView(i, w, budget)
 	}
 	board := strings.Join(lanes, "\n")
-	head := truncate(fmt.Sprintf("kanban · %s · ? ajuda", m.Board.Name), w)
+	name := truncate(m.Board.Name, max(w-24, 8))
+	head := fmt.Sprintf("%s · %s · %s", brand.Render("kanban"), name, dim.Render("? ajuda"))
 	return head + "\n\n" + board + "\n\n" + m.footer() + "\n"
 }
