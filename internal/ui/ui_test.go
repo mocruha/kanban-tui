@@ -660,3 +660,173 @@ func TestToggleDonePersistsAndUndo(t *testing.T) {
 		t.Error("x em coluna vazia não deveria pedir save")
 	}
 }
+
+// mouse constrói um tea.MouseMsg (coordenadas 0-based, como o parser SGR entrega).
+func mouse(action tea.MouseAction, button tea.MouseButton, x, y int) tea.Msg {
+	return tea.MouseMsg{Action: action, Button: button, X: x, Y: y}
+}
+
+// geomModel fixa o tamanho da tela para geometria determinística:
+// visibleRows = 24-4 = 20, 3 lanes → budget = (20-2-9)/3 = 3.
+// Layout: y0=2; lane0 (2 cards): corpo em y 4-5, fim em 6; lane1 começa em 8
+// (borda 8, header 9, card em 10); lane2 começa em 14.
+func geomModel(t *testing.T, cols ...[]string) Model {
+	t.Helper()
+	b := store.Default()
+	for i, cs := range cols {
+		for _, s := range cs {
+			b.Columns[i].Cards = append(b.Columns[i].Cards, store.Card{Title: s})
+		}
+	}
+	m := New(b)
+	cur, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m = cur.(Model)
+	if got := m.laneBudget(); got != 3 {
+		t.Fatalf("budget esperado 3, obtive %d", got)
+	}
+	return m
+}
+
+func TestMouseTargetGeometry(t *testing.T) {
+	m := geomModel(t, []string{"a", "b"}, []string{"x"}, nil)
+	if col, idx, kind := m.mouseTarget(10, 4); kind != hitCard || col != 0 || idx != 0 {
+		t.Errorf("card 'a': queria (0,0,card), obtive (%d,%d,%d)", col, idx, kind)
+	}
+	if col, idx, kind := m.mouseTarget(10, 5); kind != hitCard || idx != 1 {
+		t.Errorf("card 'b': queria (_,1,card), obtive (%d,%d,%d)", col, idx, kind)
+	}
+	if col, idx, kind := m.mouseTarget(10, 9); kind != hitLane || col != 1 {
+		t.Errorf("header da lane 1: queria (1,_,lane), obtive (%d,%d,%d)", col, idx, kind)
+	}
+	if _, idx, kind := m.mouseTarget(10, 10); kind != hitCard || idx != 0 {
+		t.Errorf("card 'x': queria (_,0,card), obtive (%d,%d,%d)", 0, idx, kind)
+	}
+	if _, _, kind := m.mouseTarget(10, 0); kind != hitNone { // cabeçalho do app
+		t.Errorf("y=0 deveria ser hitNone, obtive %d", kind)
+	}
+	if _, _, kind := m.mouseTarget(10, 100); kind != hitNone { // abaixo do quadro
+		t.Errorf("y=100 deveria ser hitNone, obtive %d", kind)
+	}
+	if _, _, kind := m.mouseTarget(900, 4); kind != hitNone { // fora da largura
+		t.Errorf("x grande deveria ser hitNone, obtive %d", kind)
+	}
+}
+
+func TestMouseDragMoveAndUndo(t *testing.T) {
+	m := geomModel(t, []string{"a", "b"}, []string{"x"}, nil)
+	m = send(t, m, "q") // (o send do teste ignora msgs não-chave; mantém estado)
+	// press sobre 'b' (lane 0, y=5)
+	cur, _ := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 5))
+	m = cur.(Model)
+	if m.drag == nil || m.drag.srcCol != 0 || m.drag.srcCard != 1 {
+		t.Fatalf("press deveria iniciar drag: %+v", m.drag)
+	}
+	// motion até o header da lane 1 (y=9)
+	cur, _ = m.Update(mouse(tea.MouseActionMotion, tea.MouseButtonLeft, 10, 9))
+	m = cur.(Model)
+	if m.drag.overCol != 1 {
+		t.Errorf("motion: overCol deveria ser 1, obtive %d", m.drag.overCol)
+	}
+	// release no fim da lane 1 (hitLane) → 'b' vai para o fim
+	cur, cmd := m.Update(mouse(tea.MouseActionRelease, tea.MouseButtonLeft, 10, 9))
+	m = cur.(Model)
+	if cmd == nil {
+		t.Fatal("drop deveria pedir save")
+	}
+	if m.drag != nil {
+		t.Error("release deveria limpar drag")
+	}
+	if len(m.cards(0)) != 1 || m.cards(0)[0].Title != "a" {
+		t.Errorf("origem: queria [a], obtive %#v", m.cards(0))
+	}
+	if got := m.cards(1); len(got) != 2 || got[1].Title != "b" {
+		t.Errorf("destino: queria [x b], obtive %#v", got)
+	}
+	// undo desfaz o drag
+	m = send(t, m, "u")
+	if len(m.cards(0)) != 2 || len(m.cards(1)) != 1 {
+		t.Errorf("undo do drag falhou: %#v / %#v", m.cards(0), m.cards(1))
+	}
+}
+
+func TestMouseDragReleaseOutsideIsNoOp(t *testing.T) {
+	m := geomModel(t, []string{"a"}, []string{"x"}, nil)
+	cur, _ := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 4))
+	m = cur.(Model)
+	cur, cmd := m.Update(mouse(tea.MouseActionRelease, tea.MouseButtonLeft, 10, 100))
+	m = cur.(Model)
+	if m.drag != nil {
+		t.Error("drag deveria ser limpo no release")
+	}
+	if cmd != nil {
+		t.Error("release fora do quadro não deveria pedir save")
+	}
+	if len(m.cards(0)) != 1 || len(m.cards(1)) != 1 {
+		t.Error("nada deveria ter se movido")
+	}
+}
+
+func TestMouseDragReorderSameColumn(t *testing.T) {
+	m := geomModel(t, []string{"a", "b", "c"}, nil, nil)
+	cur, _ := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 4)) // 'a'
+	m = cur.(Model)
+	cur, cmd := m.Update(mouse(tea.MouseActionRelease, tea.MouseButtonLeft, 10, 6)) // linha do 'c'
+	m = cur.(Model)
+	if cmd == nil {
+		t.Fatal("reorder deveria pedir save")
+	}
+	got := m.cards(0)
+	if len(got) != 3 || got[0].Title != "b" || got[1].Title != "c" || got[2].Title != "a" {
+		t.Errorf("queria [b c a], obtive %#v", got)
+	}
+	// soltar em cima do próprio card: no-op
+	cur, cmd = m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 4)) // 'b' (idx 0)
+	m = cur.(Model)
+	if _, cmd = m.Update(mouse(tea.MouseActionMotion, tea.MouseButtonLeft, 10, 4)); cmd != nil {
+		t.Error("motion não deveria pedir save")
+	}
+	cur, cmd = m.Update(mouse(tea.MouseActionRelease, tea.MouseButtonLeft, 10, 4))
+	if cmd != nil {
+		t.Error("soltar no mesmo lugar não deveria pedir save")
+	}
+	_ = cur
+}
+
+func TestMouseWheelScrollsNoSave(t *testing.T) {
+	var many []string
+	for i := range 10 {
+		many = append(many, fmt.Sprintf("m%02d", i))
+	}
+	m := geomModel(t, many, nil, nil)
+	cur, cmd := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonWheelDown, 10, 5))
+	m = cur.(Model)
+	if cmd != nil {
+		t.Error("wheel não deveria pedir save")
+	}
+	if m.scroll[0] != 1 {
+		t.Errorf("wheel down deveria rolar p/ baixo, scroll=%d", m.scroll[0])
+	}
+	cur, _ = m.Update(mouse(tea.MouseActionPress, tea.MouseButtonWheelUp, 10, 5))
+	m = cur.(Model)
+	if m.scroll[0] != 0 {
+		t.Errorf("wheel up deveria voltar, scroll=%d", m.scroll[0])
+	}
+	// wheel no fim da lista: clampa
+	for range 20 {
+		cur, _ = m.Update(mouse(tea.MouseActionPress, tea.MouseButtonWheelDown, 10, 5))
+		m = cur.(Model)
+	}
+	if m.scroll[0] != 9 {
+		t.Errorf("clamp: queria 9, obtive %d", m.scroll[0])
+	}
+}
+
+func TestMouseIgnoredOutsideBrowse(t *testing.T) {
+	m := geomModel(t, []string{"a"}, nil, nil)
+	m = send(t, m, "n") // modo editor
+	cur, cmd := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 4))
+	m = cur.(Model)
+	if cmd != nil || m.drag != nil || m.col != 0 {
+		t.Error("mouse deveria ser ignorado no editor")
+	}
+}

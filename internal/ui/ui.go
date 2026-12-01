@@ -74,6 +74,9 @@ type Model struct {
 	undo []snapshot
 	redo []snapshot
 
+	// drag é o arrasto de card em curso com o mouse (nil quando parado).
+	drag *dragState
+
 	// dirty indica uma alteração ainda não gravada; SaveErr é o último erro
 	// de gravação reportado de volta pelo main (via SaveResultMsg).
 	dirty bool
@@ -276,6 +279,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.visibleRows = max(msg.Height-4, 8)
 		return m, nil
 
+	case tea.MouseMsg:
+		if m.mode != modeBrowse {
+			m.drag = nil
+			return m, nil // editor, ajuda e confirmação não usam mouse
+		}
+		return m.updateMouse(msg)
+
 	case tea.KeyMsg:
 		if m.mode == modeConfirmDelete {
 			return m.updateConfirmDelete(msg)
@@ -288,6 +298,168 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateEditor(msg)
 		}
 		return m.updateBrowse(msg)
+	}
+	return m, nil
+}
+
+// laneBudget é quantas linhas de corpo cabem em cada lane (todas têm o mesmo
+// orçamento no layout empilhado).
+func (m Model) laneBudget() int {
+	n := len(m.Board.Columns)
+	// Cada lane ocupa 3 linhas fixas (borda topo, cabeçalho, borda base) mais
+	// o corpo; as lanes são separadas por 1 quebra de linha cada.
+	return max((m.visibleRows-(n-1)-3*n)/max(n, 1), 1)
+}
+
+// laneBody espelha a geometria de laneView sem renderizar: devolve o topo da
+// janela de cards, quantos cards aparecem e quantas linhas o corpo ocupa.
+// O hit-test do mouse usa isto — nunca duplica a matemática do render.
+func (m Model) laneBody(i, budget int) (top, shown, bodyLines int) {
+	col := m.Board.Columns[i]
+	if (m.mode != modeBrowse && i == m.col) || len(col.Cards) == 0 {
+		return 0, 0, 1 // linha do editor ou "(vazio)"
+	}
+	active := m.col == i && (m.mode == modeBrowse || m.mode == modeConfirmDelete)
+	vis := budget
+	if len(col.Cards) > budget {
+		vis = max(budget-1, 1) // uma linha vira o indicador ↕
+	}
+	focus := m.card
+	if !active {
+		focus = m.scroll[i]
+	}
+	top = window(m.scroll[i], vis, focus, len(col.Cards))
+	shown = min(len(col.Cards)-top, vis)
+	bodyLines = shown
+	if hidden := len(col.Cards) - (top + shown); hidden > 0 {
+		bodyLines++
+	}
+	return top, shown, bodyLines
+}
+
+type hitKind int
+
+const (
+	hitNone hitKind = iota
+	hitLane         // corpo/bordas da lane, mas fora de um card
+	hitCard
+)
+
+// mouseTarget mapeia (x, y) — 0-based, como o parser SGR do Bubble Tea — em
+// (coluna, índice do card, tipo de alvo). As lanes ocupam a linha toda
+// (w+2 células) e são empilhadas: a coluna é decidida pela linha y.
+func (m Model) mouseTarget(x, y int) (col, idx int, kind hitKind) {
+	w := max(m.width, 30)
+	if x < 0 || x > w+1 || y < 0 {
+		return 0, 0, hitNone
+	}
+	budget := m.laneBudget()
+	y0 := 2 // header do app + linha em branco
+	for i := range m.Board.Columns {
+		top, shown, bodyLines := m.laneBody(i, budget)
+		rel := y - y0
+		if rel < 0 {
+			return 0, 0, hitNone // cabeçalho do app
+		}
+		if rel < bodyLines+3 {
+			if rel >= 2 && rel < 2+shown {
+				return i, top + rel - 2, hitCard
+			}
+			return i, 0, hitLane
+		}
+		y0 += bodyLines + 4 // corpo + 3 fixas + linha separadora
+	}
+	return 0, 0, hitNone // abaixo do quadro
+}
+
+// dragState rastreia um arrasto em curso: origem do card e coluna sob o
+// cursor (para o destaque de alvo).
+type dragState struct {
+	srcCol, srcCard, overCol int
+}
+
+func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	// MouseMsg (v1.3) não tem IsWheel(); wheel chega como "press" com estes botões.
+	if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
+		if m.drag != nil {
+			return m, nil
+		}
+		col, _, kind := m.mouseTarget(msg.X, msg.Y)
+		if kind == hitNone {
+			return m, nil
+		}
+		switch msg.Button {
+		case tea.MouseButtonWheelUp:
+			m.scroll[col] = max(m.scroll[col]-1, 0)
+		case tea.MouseButtonWheelDown:
+			m.scroll[col] = min(m.scroll[col]+1, max(len(m.Board.Columns[col].Cards)-1, 0))
+		}
+		return m, nil
+	}
+
+	switch msg.Action {
+	case tea.MouseActionPress:
+		if msg.Button != tea.MouseButtonLeft {
+			return m, nil
+		}
+		col, idx, kind := m.mouseTarget(msg.X, msg.Y)
+		switch kind {
+		case hitCard:
+			m.col, m.card = col, idx
+			m.clampCard()
+			m.drag = &dragState{srcCol: col, srcCard: m.card, overCol: col}
+		case hitLane:
+			m.col = col
+			m.clampCard()
+		case hitNone:
+			// fora do quadro: nada
+		}
+		return m, nil
+
+	case tea.MouseActionMotion:
+		if m.drag == nil {
+			return m, nil
+		}
+		col, _, kind := m.mouseTarget(msg.X, msg.Y)
+		d := *m.drag // cópia: Model é valor; nunca mutar através do ponteiro compartilhado
+		d.overCol = -1
+		if kind != hitNone {
+			d.overCol = col
+		}
+		m.drag = &d
+		return m, nil
+
+	case tea.MouseActionRelease:
+		if m.drag == nil {
+			return m, nil
+		}
+		drag := m.drag
+		m.drag = nil
+		if msg.Button != tea.MouseButtonLeft {
+			return m, nil
+		}
+		col, idx, kind := m.mouseTarget(msg.X, msg.Y)
+		if kind == hitNone {
+			return m, nil // solto fora: cancela sem mover
+		}
+		// hitLane (incl. cabeçalho da lane) = fim da lista; hitCard = antes
+		// do card sob o cursor.
+		pos := len(m.Board.Columns[col].Cards)
+		if kind == hitCard {
+			pos = idx
+		}
+		if col == drag.srcCol {
+			pos = min(pos, len(m.Board.Columns[col].Cards)-1)
+			if pos == drag.srcCard {
+				return m, nil // no mesmo lugar: nada a gravar
+			}
+		}
+		m.col, m.card = drag.srcCol, drag.srcCard
+		m.clampCard()
+		m.pushUndo()
+		m.moveCard(col, pos)
+		m.scroll[col] = window(m.scroll[col], max(m.laneBudget()-1, 1), pos, len(m.cards(col)))
+		return m.changed()
 	}
 	return m, nil
 }
@@ -476,6 +648,7 @@ func (m Model) updateEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 var (
 	colInactive   = lipgloss.NewStyle().Border(lipgloss.NormalBorder()).Padding(0, 1)
 	colActive     = colInactive.BorderForeground(lipgloss.Color("205"))
+	dragOverStyle = colInactive.Border(lipgloss.ThickBorder()).BorderForeground(lipgloss.Color("214"))
 	header        = lipgloss.NewStyle().Bold(true)
 	cardFocused   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("212"))
 	dim           = lipgloss.NewStyle().Faint(true)
@@ -525,22 +698,17 @@ func (m Model) laneView(i, w, budget int) string {
 	case len(col.Cards) == 0:
 		lines = append(lines, dim.Render("   (vazio)"))
 	default:
-		// Se a lista não cabe inteira, uma linha do budget vira o indicador.
-		vis := budget
-		if len(col.Cards) > budget {
-			vis = max(budget-1, 1)
-		}
-		focus := m.card
-		if !active {
-			focus = m.scroll[i]
-		}
-		top := window(m.scroll[i], vis, focus, len(col.Cards))
-		shown := min(len(col.Cards)-top, vis)
+		// A geometria da janela de cards vem de laneBody (a mesma que o
+		// hit-test do mouse usa).
+		top, shown, _ := m.laneBody(i, budget)
 		for j := top; j < top+shown; j++ {
 			txt := truncate(col.Cards[j].Title, content-3) // " ▸ " custa 3 células
-			if active && j == m.card {
+			switch {
+			case active && j == m.card && m.drag != nil:
+				lines = append(lines, dim.Render(" ▸ "+txt)) // origem do arrasto
+			case active && j == m.card:
 				lines = append(lines, cardFocused.Render(" ▸ "+txt))
-			} else {
+			default:
 				lines = append(lines, "   "+txt) // mesmo prefixo de 3 células do foco
 			}
 		}
@@ -549,10 +717,14 @@ func (m Model) laneView(i, w, budget int) string {
 		}
 	}
 
+	style := colInactive
 	if active {
-		return colActive.Width(w).Render(strings.Join(lines, "\n"))
+		style = colActive
 	}
-	return colInactive.Width(w).Render(strings.Join(lines, "\n"))
+	if m.drag != nil && m.drag.overCol == i && !active {
+		style = dragOverStyle // lane alvo do arrasto
+	}
+	return style.Width(w).Render(strings.Join(lines, "\n"))
 }
 
 // footer lista SÓ as teclas válidas agora (atalho morto treina o usuário a
@@ -602,9 +774,7 @@ func (m Model) footer() string {
 func (m Model) View() string {
 	w := max(m.width, 30)
 	n := len(m.Board.Columns)
-	// Cada lane ocupa 3 linhas fixas (borda topo, cabeçalho, borda base) mais
-	// o corpo; as lanes são separadas por 1 quebra de linha cada.
-	budget := max((m.visibleRows-(n-1)-3*n)/max(n, 1), 1)
+	budget := m.laneBudget()
 	lanes := make([]string, n)
 	for i := range m.Board.Columns {
 		lanes[i] = m.laneView(i, w, budget)
