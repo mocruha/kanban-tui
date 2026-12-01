@@ -304,3 +304,65 @@ func TestOpenSkipsImportWhenBoardsExist(t *testing.T) {
 		t.Errorf("queria só 'primeiro', obtive %#v", list)
 	}
 }
+
+func TestOpenLegacyRejectsOversized(t *testing.T) {
+	dir := t.TempDir()
+	jsonPath := filepath.Join(dir, "board.json")
+	if err := os.WriteFile(jsonPath, make([]byte, maxLegacySize+256), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(filepath.Join(dir, "kanban.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if s.LegacyImported || s.LegacyImportErr == nil {
+		t.Errorf("arquivo acima do limite deve ser rejeitado: imported=%v err=%v", s.LegacyImported, s.LegacyImportErr)
+	}
+	list, _ := s.ListBoards()
+	if len(list) != 0 {
+		t.Errorf("nada deveria ser inserido: %#v", list)
+	}
+}
+
+func TestOpenLegacyCommitSurvivesRenameFailure(t *testing.T) {
+	dir := t.TempDir()
+	jsonPath := filepath.Join(dir, "board.json")
+	if err := os.WriteFile(jsonPath, []byte(`{"columns":[{"title":"A","cards":[]}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dir, "sub", "kanban.db")
+	// sub/ existe após o Open; o rename do JSON falha quando o diretório
+	// que o contém fica sem escrita (mesmo uid, sem root).
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+
+	var n int
+	if err := s.db.QueryRow(`SELECT count(*) FROM boards`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("pré-condição: banco vazio, tem %d quadros", n)
+	}
+	s.importLegacy(jsonPath)
+	if !s.LegacyImported {
+		t.Fatalf("commit deveria contar como importado mesmo com rename falho; err=%v", s.LegacyImportErr)
+	}
+	if s.LegacyImportErr == nil {
+		t.Error("rename falho deveria aparecer em LegacyImportErr")
+	}
+	list, _ := s.ListBoards()
+	if len(list) != 1 || list[0].Name != "board" {
+		t.Errorf("quadro deveria existir: %#v", list)
+	}
+	if _, err := os.Stat(jsonPath); err != nil {
+		t.Error("JSON sem rename deveria continuar no lugar (cópia conhecida)")
+	}
+}
