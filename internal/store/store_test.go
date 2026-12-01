@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -401,5 +402,95 @@ func TestDefaultTitles(t *testing.T) {
 	}
 	if got := DefaultTitles(6); len(got) != 6 || got[5] != "Coluna 6" {
 		t.Errorf("DefaultTitles(6) = %#v", got)
+	}
+}
+
+// ---- importação do legado ----
+
+func TestOpenImportsLegacyJSON(t *testing.T) {
+	dir := t.TempDir()
+	jsonPath := filepath.Join(dir, "board.json")
+	content := `{"columns":[
+		{"title":"Backlog","cards":["planejar"]},
+		{"title":"A Fazer","cards":["escrever","café"]},
+		{"title":"Feito","cards":[]}]}`
+	if err := writeFile(jsonPath, content); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(filepath.Join(dir, "kanban.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if !s.LegacyImported {
+		t.Fatalf("deveria importar o legado; err=%v", s.LegacyImportErr)
+	}
+	list, _ := s.ListBoards()
+	if len(list) != 1 || list[0].Name != "board" {
+		t.Fatalf("queria quadro 'board', obtive %#v", list)
+	}
+	b, err := s.LoadBoard(list[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Columns[0].Cards[0].Title != "planejar" || b.Columns[1].Cards[1].Title != "café" || b.Columns[1].Cards[1].Done {
+		t.Errorf("cards importados errados: %#v %#v", b.Columns[0].Cards, b.Columns[1].Cards)
+	}
+	if _, err := os.Stat(jsonPath); !errors.Is(err, os.ErrNotExist) {
+		t.Error("board.json deveria ter sido renomeado")
+	}
+	if _, err := os.Stat(jsonPath + ".migrated"); err != nil {
+		t.Errorf("falta board.json.migrated: %v", err)
+	}
+}
+
+func TestOpenLegacyCorrupted(t *testing.T) {
+	dir := t.TempDir()
+	jsonPath := filepath.Join(dir, "board.json")
+	if err := writeFile(jsonPath, "isso não é json {{{"); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(filepath.Join(dir, "kanban.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if s.LegacyImported || s.LegacyImportErr == nil {
+		t.Errorf("corrompido: queria LegacyImportErr, obtive imported=%v err=%v", s.LegacyImported, s.LegacyImportErr)
+	}
+	if _, err := s.CreateBoard("novo", 3); err != nil {
+		t.Errorf("importação ruim não pode impedir o uso do banco: %v", err)
+	}
+	if _, err := os.Stat(jsonPath); err != nil {
+		t.Error("o JSON intacto deveria continuar no lugar")
+	}
+}
+
+func TestOpenSkipsImportWhenBoardsExist(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "kanban.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateBoard("primeiro", 3); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	if err := writeFile(filepath.Join(filepath.Dir(dbPath), "board.json"),
+		`{"columns":[{"title":"Fantasma","cards":[]}]}`); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if s2.LegacyImported {
+		t.Error("banco com quadros não deve importar legado")
+	}
+	list, _ := s2.ListBoards()
+	if len(list) != 1 || list[0].Name != "primeiro" {
+		t.Errorf("queria só 'primeiro', obtive %#v", list)
 	}
 }

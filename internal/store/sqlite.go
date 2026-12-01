@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,11 +66,86 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("inicializar schema em %s: %w", path, err)
 	}
+	s.importLegacy(filepath.Join(filepath.Dir(path), "board.json"))
 	return s, nil
 }
 
 // Close libera o banco.
 func (s *Store) Close() error { return s.db.Close() }
+
+// importLegacy traz o board.json do diretório para o banco quando este ainda
+// está vazio. Qualquer falha é registrada em LegacyImportErr e o app segue.
+func (s *Store) importLegacy(jsonPath string) {
+	var n int
+	if err := s.db.QueryRow(`SELECT count(*) FROM boards`).Scan(&n); err != nil {
+		s.LegacyImportErr = fmt.Errorf("verificar quadros existentes: %w", err)
+		return
+	}
+	if n > 0 {
+		return // banco já tem quadros: nada a importar
+	}
+	if _, err := os.Stat(jsonPath); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			s.LegacyImportErr = fmt.Errorf("procurar legado em %s: %w", jsonPath, err)
+		}
+		return
+	}
+	if err := s.importLegacyFile(jsonPath); err != nil {
+		s.LegacyImportErr = err
+		return
+	}
+	s.LegacyImported = true
+}
+
+func (s *Store) importLegacyFile(jsonPath string) error {
+	f, err := os.Open(jsonPath)
+	if err != nil {
+		return fmt.Errorf("importar %s: %w", jsonPath, err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, MaxFileSize+1))
+	if err != nil {
+		return fmt.Errorf("importar %s: %w", jsonPath, err)
+	}
+	if len(data) > MaxFileSize {
+		return fmt.Errorf("importar %s: arquivo grande demais (%d bytes, limite %d)", jsonPath, len(data), MaxFileSize)
+	}
+	cols, err := decodeLegacyColumns(data)
+	if err != nil {
+		return fmt.Errorf("importar %s: %w", jsonPath, err)
+	}
+	if len(cols) > MaxColumns {
+		return fmt.Errorf("importar %s: %d colunas acima do limite de %d", jsonPath, len(cols), MaxColumns)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("importar %s: %w", jsonPath, err)
+	}
+	if err := insertBoard(tx, "board", cols); err != nil {
+		tx.Rollback()
+		return fmt.Errorf("importar %s: %w", jsonPath, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("importar %s: %w", jsonPath, err)
+	}
+	if err := os.Rename(jsonPath, jsonPath+".migrated"); err != nil {
+		// Os dados já estão no banco; só o aviso de que ficou cópia velha.
+		return fmt.Errorf("quadro legado importado, mas renomear %s falhou: %w", jsonPath, err)
+	}
+	return nil
+}
+
+func insertBoard(tx *sql.Tx, name string, cols []Column) error {
+	res, err := tx.Exec(`INSERT INTO boards (name) VALUES (?)`, name)
+	if err != nil {
+		return err
+	}
+	boardID, err := res.LastInsertId()
+	if err != nil {
+		return err
+	}
+	return insertColumns(tx, boardID, cols)
+}
 
 func insertColumns(tx *sql.Tx, boardID int64, cols []Column) error {
 	for i, c := range cols {
