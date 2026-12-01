@@ -126,6 +126,34 @@ func TestSaveRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRoundTripColumnsAndCards(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "board.json")
+	b := &Board{Columns: []Column{
+		{Title: "Backlog", Cards: []string{"ideia", "outra ideia"}},
+		{Title: ColTodo, Cards: []string{}},
+		{Title: ColDoing, Cards: []string{"tarefa em andamento"}},
+		{Title: ColDone, Cards: []string{"concluída"}},
+	}}
+	if err := Save(p, b); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	got, err := Load(p)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(got.Columns) != len(b.Columns) {
+		t.Fatalf("queria %d colunas, obtive %d", len(b.Columns), len(got.Columns))
+	}
+	for i, want := range b.Columns {
+		if got.Columns[i].Title != want.Title {
+			t.Errorf("coluna %d: queria título %q, obtive %q", i, want.Title, got.Columns[i].Title)
+		}
+		if !reflect.DeepEqual(got.Columns[i].Cards, want.Cards) {
+			t.Errorf("coluna %d: queria cards %#v, obtive %#v", i, want.Cards, got.Columns[i].Cards)
+		}
+	}
+}
+
 func TestLoadKeepsTitlesAndModTime(t *testing.T) {
 	p := t.TempDir() + "/board.json"
 	b := Default()
