@@ -30,6 +30,13 @@ const (
 // maxUndo limita a pilha de desfazer; cada entrada é um snapshot do quadro.
 const maxUndo = 50
 
+// Largura mínima de uma coluna antes de o quadro rolar na horizontal, e o
+// espaço em branco entre colunas vizinhas.
+const (
+	minLaneW = 16
+	laneGap  = 1
+)
+
 // SaveMsg é emitido quando o board mudou e precisa ser gravado. Quem roda o
 // programa (main ou teste) decide como gravar.
 type SaveMsg struct {
@@ -52,7 +59,7 @@ func SetSaveDst(dst func(SaveMsg)) {
 }
 
 type snapshot struct {
-	cards     [][]store.Card // cópia dos cards de cada coluna (inclui Done)
+	cards     [][]store.Card // cópia dos cards de cada coluna
 	titles    []string       // títulos das colunas (undo de rename)
 	col, card int
 }
@@ -67,6 +74,8 @@ type Model struct {
 	mode       editMode
 	editingIdx int // card em edição (índice); -1 quando é card novo
 	ti         textinput.Model
+	tiDesc     textinput.Model
+	field      int // 0 = título, 1 = descrição (só no editor de card)
 	// editErr é a mensagem de rejeição do editor (ex.: renomear para um
 	// título já usado); esvazia ao fechar o editor.
 	editErr string
@@ -101,12 +110,18 @@ func New(board *store.Board) Model {
 	ti := textinput.New()
 	ti.CharLimit = 120
 	ti.Prompt = "" // o textinput já traz "> " de fábrica; aqui não queremos prompt
+
+	td := textinput.New()
+	td.CharLimit = 280
+	td.Prompt = ""
+
 	return Model{
 		Board: board,
 		mode:  modeBrowse, editingIdx: -1,
 		scroll:      make([]int, len(board.Columns)),
 		ramp:        columnRamp(len(board.Columns)),
 		ti:          ti,
+		tiDesc:      td,
 		width:       80,
 		visibleRows: 18,
 	}
@@ -115,6 +130,10 @@ func New(board *store.Board) Model {
 func (m Model) Init() tea.Cmd { return nil }
 
 func (m Model) cards(c int) []store.Card { return m.Board.Columns[c].Cards }
+
+// doneCol diz se a coluna é a última do quadro. Card na última coluna é
+// concluído por posição — não existe mais flag manual.
+func (m Model) doneCol(i int) bool { return i == len(m.Board.Columns)-1 }
 
 // clampCard ajusta o cursor quando a coluna mudou ou perdeu cards.
 func (m *Model) clampCard() {
@@ -279,8 +298,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
-		// -4: cabeçalho, duas linhas em branco e rodapé do View.
-		m.visibleRows = max(msg.Height-4, 8)
+		// -4: cabeçalho, duas linhas em branco e rodapé do View. Abaixo de
+		// 3 linhas de quadro o View degrada para um aviso (sem lanes).
+		m.visibleRows = max(msg.Height-4, 1)
 		return m, nil
 
 	case tea.MouseMsg:
@@ -306,39 +326,247 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// laneBudget é quantas linhas de corpo cabem em cada lane (todas têm o mesmo
-// orçamento no layout empilhado).
-func (m Model) laneBudget() int {
-	n := len(m.Board.Columns)
-	// Cada lane ocupa 3 linhas fixas (borda topo, cabeçalho, borda base) mais
-	// o corpo; as lanes são separadas por 1 quebra de linha cada.
-	return max((m.visibleRows-(n-1)-3*n)/max(n, 1), 1)
+// laneHeight é a altura total (com bordas) de cada coluna.
+func (m Model) laneHeight() int { return max(m.visibleRows, 3) }
+
+// tooSmall indica que a janela não comporta nem uma coluna; o View troca o
+// quadro por um aviso de uma linha em vez de vazar da tela.
+func (m Model) tooSmall() bool { return m.visibleRows < 3 }
+
+// laneArea é quantas linhas de cards cabem dentro de uma coluna.
+func (m Model) laneArea() int {
+	h := m.laneHeight()
+	if h >= 7 {
+		return h - 4 // bordas + cabeçalho + régua
+	}
+	if h > 3 {
+		return h - 3 // bordas + cabeçalho
+	}
+	return 0
 }
 
-// laneBody espelha a geometria de laneView sem renderizar: devolve o topo da
-// janela de cards, quantos cards aparecem e quantas linhas o corpo ocupa.
-// O hit-test do mouse usa isto — nunca duplica a matemática do render.
-func (m Model) laneBody(i, budget int) (top, shown, bodyLines int) {
+// laneLayout decide a largura das colunas e quais aparecem lado a lado.
+// Quando não cabem todas na largura da janela, a viewport rola na horizontal
+// e first é o índice da primeira coluna visível (sempre contém a focada).
+func (m Model) laneLayout() (laneW, first, vis int) {
+	n := len(m.Board.Columns)
+	total := max(m.width, 8)
+	if n <= 1 {
+		return total, 0, max(n, 1)
+	}
+	if n*minLaneW+(n-1)*laneGap <= total {
+		return (total - (n-1)*laneGap) / n, 0, n
+	}
+	vis = min(max((total+laneGap)/(minLaneW+laneGap), 1), n)
+	laneW = max((total-(vis-1)*laneGap)/vis, 4)
+	first = min(max(m.col-vis/2, 0), n-vis)
+	return laneW, first, vis
+}
+
+// cardTextWidth é a largura útil de texto dentro de uma caixa de card.
+func cardTextWidth(laneW int, boxed bool) int {
+	if boxed {
+		return max(laneW-8, 1) // borda+padding da lane (4) + borda+padding da caixa (4)
+	}
+	return max(laneW-4, 1)
+}
+
+// cardText devolve as linhas de título e descrição de um card. Fora de foco
+// só o título, numa linha; focado, quebra em até maxLines linhas.
+func cardText(c store.Card, w, maxLines int, focused bool) (title, desc []string) {
+	w = max(w, 1)
+	if !focused {
+		return []string{ellipsize(c.Title, w)}, nil
+	}
+	maxLines = max(maxLines, 1)
+	title = wrapLines(c.Title, w, min(2, maxLines))
+	if rest := maxLines - len(title); rest > 0 && strings.TrimSpace(c.Description) != "" {
+		desc = wrapLines(c.Description, w, rest)
+	}
+	if len(title) == 0 && len(desc) == 0 {
+		title = []string{ellipsize(c.Title, w)}
+	}
+	return title, desc
+}
+
+// cardSlot mapeia uma caixa renderizada para o índice do card e a faixa de
+// linhas relativa ao topo da área de cards (0-based).
+type cardSlot struct {
+	idx, top, height int
+}
+
+// laneCards monta a área de cards da coluna i. Devolve os slots (para o
+// hit-test do mouse), as linhas já estilizadas — sem preencher o resto da
+// área — e se sobrou card fora da janela. top respeita o scroll, mas a
+// coluna focada sempre mantém o card focado à vista.
+func (m Model) laneCards(i, laneW, area int) ([]cardSlot, []string, bool) {
+	cards := m.cards(i)
+	if area <= 0 || len(cards) == 0 {
+		return nil, nil, false
+	}
+	boxed := area >= 3
+	w := cardTextWidth(laneW, boxed)
+	active := i == m.col && (m.mode == modeBrowse || m.mode == modeConfirmDelete)
+	done := m.doneCol(i)
+	focused := -1
+	if active && len(cards) > 0 {
+		focused = min(max(m.card, 0), len(cards)-1)
+	}
+
+	// Quantas linhas de conteúdo o card focado pode ocupar.
+	maxContent := 1
+	if boxed {
+		maxContent = min(max(area-2, 1), 5)
+	}
+
+	heights := make([]int, len(cards))
+	for j := range cards {
+		if !boxed {
+			heights[j] = 1
+			continue
+		}
+		title, desc := cardText(cards[j], w, maxContent, j == focused)
+		heights[j] = 2 + len(title) + len(desc) // bordas da caixa
+	}
+
+	top := min(max(m.scroll[i], 0), len(cards)-1)
+	if focused >= 0 {
+		if top > focused {
+			top = focused
+		}
+		used := 0
+		for top < focused {
+			used = 0
+			for k := top; k <= focused; k++ {
+				used += heights[k]
+			}
+			if used <= area {
+				break
+			}
+			top++
+		}
+	}
+
+	end, used := top, 0
+	for end < len(cards) && used+heights[end] <= area {
+		used += heights[end]
+		end++
+	}
+
+	slots := make([]cardSlot, 0, end-top)
+	lines := make([]string, 0, used)
+	y := 0
+	for j := top; j < end; j++ {
+		if boxed {
+			block := m.renderCard(i, j, w, maxContent, j == focused, done)
+			slots = append(slots, cardSlot{idx: j, top: y, height: heights[j]})
+			lines = append(lines, block...)
+		} else {
+			slots = append(slots, cardSlot{idx: j, top: y, height: 1})
+			lines = append(lines, m.renderCompact(i, j, w, j == focused, done))
+		}
+		y += heights[j]
+	}
+	return slots, lines, top > 0 || end < len(cards)
+}
+
+// renderCard desenha um card como caixa: título (e descrição, se focado).
+func (m Model) renderCard(i, j, w, maxContent int, focused, done bool) []string {
+	c := m.cards(i)[j]
+	title, desc := cardText(c, w, maxContent, focused)
+	text := make([]string, 0, len(title)+len(desc))
+	for _, t := range title {
+		switch {
+		case done:
+			text = append(text, cardDone.Render(t))
+		case focused:
+			text = append(text, cardTitleFocus.Render(t))
+		default:
+			text = append(text, t)
+		}
+	}
+	for _, t := range desc {
+		if done {
+			text = append(text, cardDone.Render(t))
+		} else {
+			text = append(text, cardDesc.Render(t))
+		}
+	}
+	if len(text) == 0 {
+		text = []string{""}
+	}
+
+	border := lipgloss.RoundedBorder()
+	borderColor := cardBorderColor
+	if focused {
+		border = lipgloss.ThickBorder()
+		borderColor = m.laneColor(i)
+	}
+	style := lipgloss.NewStyle().
+		Border(border).
+		BorderForeground(borderColor).
+		Padding(0, 1).
+		Width(max(w+2, 4))
+	return strings.Split(style.Render(strings.Join(text, "\n")), "\n")
+}
+
+// renderCompact é o card de uma linha usado quando a janela é baixa demais
+// para desenhar caixas (área < 3 linhas).
+func (m Model) renderCompact(i, j, w int, focused, done bool) string {
+	c := m.cards(i)[j]
+	prefix := "  "
+	if focused {
+		prefix = "▸ "
+	}
+	txt := ellipsize(c.Title, max(w-2, 1))
+	switch {
+	case done:
+		txt = cardDone.Render(txt)
+	case focused:
+		txt = cardTitleFocus.Render(txt)
+	}
+	return prefix + txt
+}
+
+// laneView desenha uma coluna com cabeçalho, régua e cards em caixas.
+func (m Model) laneView(i, laneW int) string {
+	h := m.laneHeight()
+	area := m.laneArea()
+	inner := max(laneW-4, 1)
 	col := m.Board.Columns[i]
-	if (m.mode != modeBrowse && i == m.col) || len(col.Cards) == 0 {
-		return 0, 0, 1 // linha do editor ou "(vazio)"
+	active := i == m.col && (m.mode == modeBrowse || m.mode == modeConfirmDelete)
+	headStyle := lipgloss.NewStyle().Bold(true).Foreground(m.laneColor(i))
+
+	_, cardLines, hidden := m.laneCards(i, laneW, area)
+	suffix := fmt.Sprintf(" (%d)", len(col.Cards))
+	if hidden {
+		suffix += " ↕"
 	}
-	active := m.col == i && (m.mode == modeBrowse || m.mode == modeConfirmDelete)
-	vis := budget
-	if len(col.Cards) > budget {
-		vis = max(budget-1, 1) // uma linha vira o indicador ↕
+	head := truncate(col.Title, max(inner-ansi.StringWidth(suffix), 1)) + suffix
+	if ansi.StringWidth(head) > inner {
+		head = truncate(head, inner)
 	}
-	focus := m.card
-	if !active {
-		focus = m.scroll[i]
+	lines := []string{headStyle.Render(truncate(head, inner))}
+	if h >= 7 {
+		lines = append(lines, dim.Render(strings.Repeat("─", inner)))
 	}
-	top = window(m.scroll[i], vis, focus, len(col.Cards))
-	shown = min(len(col.Cards)-top, vis)
-	bodyLines = shown
-	if hidden := len(col.Cards) - (top + shown); hidden > 0 {
-		bodyLines++
+
+	if len(col.Cards) == 0 && area > 0 {
+		cardLines = []string{dim.Render(" (vazio)")}
 	}
-	return top, shown, bodyLines
+	for len(cardLines) < area {
+		cardLines = append(cardLines, "")
+	}
+	if len(cardLines) > area {
+		cardLines = cardLines[:area]
+	}
+	lines = append(lines, cardLines...)
+
+	style := m.laneStyle(i, active)
+	if m.drag != nil && m.drag.overCol == i && !active {
+		style = dragOverStyle // lane alvo do arrasto
+	}
+	return style.Width(laneW - 2).Height(h - 2).Render(strings.Join(lines, "\n"))
 }
 
 type hitKind int
@@ -350,30 +578,46 @@ const (
 )
 
 // mouseTarget mapeia (x, y) — 0-based, como o parser SGR do Bubble Tea — em
-// (coluna, índice do card, tipo de alvo). As lanes ocupam a linha toda
-// (w+2 células) e são empilhadas: a coluna é decidida pela linha y.
+// (coluna, índice do card, tipo de alvo). Colunas ficam lado a lado: x decide
+// a coluna, y decide a caixa (a mesma geometria de laneCards).
 func (m Model) mouseTarget(x, y int) (col, idx int, kind hitKind) {
-	w := max(m.width, 30)
-	if x < 0 || x > w+1 || y < 0 {
+	if m.tooSmall() {
 		return 0, 0, hitNone
 	}
-	budget := m.laneBudget()
-	y0 := 2 // header do app + linha em branco
-	for i := range m.Board.Columns {
-		top, shown, bodyLines := m.laneBody(i, budget)
-		rel := y - y0
-		if rel < 0 {
-			return 0, 0, hitNone // cabeçalho do app
-		}
-		if rel < bodyLines+3 {
-			if rel >= 2 && rel < 2+shown {
-				return i, top + rel - 2, hitCard
-			}
-			return i, 0, hitLane
-		}
-		y0 += bodyLines + 4 // corpo + 3 fixas + linha separadora
+	h := m.laneHeight()
+	laneW, first, vis := m.laneLayout()
+	width := vis*(laneW+laneGap) - laneGap
+	if x < 0 || y < 2 || y >= 2+h || x >= width {
+		return 0, 0, hitNone
 	}
-	return 0, 0, hitNone // abaixo do quadro
+
+	step := laneW + laneGap
+	p := x / step
+	off := x - p*step
+	if p >= vis || off >= laneW {
+		return 0, 0, hitNone // intervalo entre colunas
+	}
+	i := first + p
+	if i >= len(m.Board.Columns) {
+		return 0, 0, hitNone
+	}
+
+	rel := y - 2
+	areaTop := 2 // borda + cabeçalho
+	if h >= 7 {
+		areaTop = 3 // borda + cabeçalho + régua
+	}
+	if rel < areaTop {
+		return i, 0, hitLane
+	}
+	ay := rel - areaTop
+	slots, _, _ := m.laneCards(i, laneW, m.laneArea())
+	for _, s := range slots {
+		if ay >= s.top && ay < s.top+s.height {
+			return i, s.idx, hitCard
+		}
+	}
+	return i, 0, hitLane
 }
 
 // dragState rastreia um arrasto em curso: origem do card e coluna sob o
@@ -392,12 +636,17 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		if kind == hitNone {
 			return m, nil
 		}
-		switch msg.Button {
-		case tea.MouseButtonWheelUp:
-			m.scroll[col] = max(m.scroll[col]-1, 0)
-		case tea.MouseButtonWheelDown:
-			m.scroll[col] = min(m.scroll[col]+1, max(len(m.Board.Columns[col].Cards)-1, 0))
+		delta := 1
+		if msg.Button == tea.MouseButtonWheelUp {
+			delta = -1
 		}
+		if col == m.col && len(m.cards(col)) > 0 {
+			// Roda sobre a coluna focada move o cursor; renderização mantém
+			// o card focado visível sem estado extra de scroll.
+			m.card = min(max(m.card+delta, 0), len(m.cards(col))-1)
+			return m, nil
+		}
+		m.scroll[col] = min(max(m.scroll[col]+delta, 0), max(len(m.Board.Columns[col].Cards)-1, 0))
 		return m, nil
 	}
 
@@ -462,7 +711,6 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		m.clampCard()
 		m.pushUndo()
 		m.moveCard(col, pos)
-		m.scroll[col] = window(m.scroll[col], max(m.laneBudget()-1, 1), pos, len(m.cards(col)))
 		return m.changed()
 	}
 	return m, nil
@@ -511,18 +759,12 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.mode = modeConfirmDelete
 		return m, nil
-	case "x": // conclui/devolve o card focado (toggle explícito por coluna)
-		c := &m.Board.Columns[m.col]
-		if len(c.Cards) == 0 {
-			return m, nil
-		}
-		m.pushUndo()
-		c.Cards[m.card].Done = !c.Cards[m.card].Done
-		return m.changed()
 	case "r":
 		m.mode = modeRenameColumn
 		m.ti.SetValue(m.Board.Columns[m.col].Title)
 		m.editErr = ""
+		m.field = 0
+		m.tiDesc.Blur()
 		m.ti.CursorEnd()
 		m.ti.Focus()
 		return m, nil
@@ -540,8 +782,7 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "n":
 		m.mode = modeNew
 		m.editingIdx = -1
-		m.ti.SetValue("")
-		m.ti.Focus()
+		m.openEditor("", "")
 		return m, nil
 	case "enter":
 		cards := m.cards(m.col)
@@ -550,9 +791,7 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.mode = modeEdit
 		m.editingIdx = m.card
-		m.ti.SetValue(cards[m.card].Title)
-		m.ti.CursorEnd()
-		m.ti.Focus()
+		m.openEditor(cards[m.card].Title, cards[m.card].Description)
 		return m, nil
 	}
 	// Dígitos 1..6 movem o card para a coluna correspondente (limite do
@@ -570,6 +809,17 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// openEditor posiciona os dois campos e foca o título.
+func (m *Model) openEditor(title, desc string) {
+	m.field = 0
+	m.editErr = ""
+	m.ti.SetValue(title)
+	m.ti.CursorEnd()
+	m.tiDesc.SetValue(desc)
+	m.tiDesc.Blur()
+	m.ti.Focus()
+}
+
 // updateConfirmDelete: d de novo apaga, qualquer outra tecla cancela.
 func (m Model) updateConfirmDelete(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	m.mode = modeBrowse
@@ -584,13 +834,14 @@ func (m Model) updateConfirmDelete(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m.changed()
 }
 
-// updateEditor trata teclas enquanto um título ou nome de coluna está sendo
-// digitado. Enter confirma (trim; vazio = descarta), Esc cancela sem tocar o
-// board, qualquer outra tecla vai para o textinput — por isso letras nunca
-// colidem com atalhos aqui.
+// updateEditor trata teclas enquanto um título/descrição ou nome de coluna
+// está sendo digitado. Enter confirma (trim; título vazio = descarta), Esc
+// cancela sem tocar no board, Tab alterna título/descrição, qualquer outra
+// tecla vai para o campo focado — por isso letras nunca colidem com atalhos.
 func (m Model) updateEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	closeEditor := func() Model {
 		m.ti.Blur()
+		m.tiDesc.Blur()
 		m.mode = modeBrowse
 		m.editingIdx = -1
 		m.editErr = ""
@@ -599,8 +850,23 @@ func (m Model) updateEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc":
 		return closeEditor(), nil
+	case "tab", "shift+tab":
+		if m.mode == modeRenameColumn {
+			return m, nil
+		}
+		if m.field == 0 {
+			m.field = 1
+			m.ti.Blur()
+			m.tiDesc.Focus()
+		} else {
+			m.field = 0
+			m.tiDesc.Blur()
+			m.ti.Focus()
+		}
+		return m, nil
 	case "enter":
 		title := strings.TrimSpace(m.ti.Value())
+		desc := strings.TrimSpace(m.tiDesc.Value())
 		if m.mode == modeRenameColumn {
 			col := &m.Board.Columns[m.col]
 			switch {
@@ -625,27 +891,32 @@ func (m Model) updateEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return closeEditor(), nil
 		case m.mode == modeNew:
 			m.pushUndo()
-			c.Cards = append(c.Cards, store.Card{Title: title})
+			c.Cards = append(c.Cards, store.Card{Title: title, Description: desc})
 			m.card = len(c.Cards) - 1
 		case m.mode == modeEdit:
 			if m.editingIdx < 0 || m.editingIdx >= len(c.Cards) {
 				return closeEditor(), nil
 			}
-			if c.Cards[m.editingIdx].Title == title {
+			card := &c.Cards[m.editingIdx]
+			if card.Title == title && card.Description == desc {
 				return closeEditor(), nil // nada mudou: sem undo nem save
 			}
 			m.pushUndo()
-			c.Cards[m.editingIdx].Title = title // preserva .Done
+			card.Title = title
+			card.Description = desc
 			m.card = m.editingIdx
 		default:
 			return closeEditor(), nil
 		}
 		return closeEditor().changed()
-	default:
-		var cmd tea.Cmd
-		m.ti, cmd = m.ti.Update(msg)
-		return m, cmd
 	}
+	var cmd tea.Cmd
+	if m.mode != modeRenameColumn && m.field == 1 {
+		m.tiDesc, cmd = m.tiDesc.Update(msg)
+	} else {
+		m.ti, cmd = m.ti.Update(msg)
+	}
+	return m, cmd
 }
 
 // ---- estilos ----
@@ -654,13 +925,18 @@ var (
 			Border(lipgloss.ThickBorder()).
 			BorderForeground(lipgloss.Color("#e9c46a")). // accent quente: alvo do arrasto, distinto do ramp frio
 			Padding(0, 1)
-	brand    = lipgloss.NewStyle().Bold(true).Foreground(brandColor)
-	cardDone = lipgloss.NewStyle().Strikethrough(true).StrikethroughSpaces(true).Faint(true)
-	dim      = lipgloss.NewStyle().Faint(true)
-	warn     = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
-	confirm  = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
-	confirmB = confirm.Bold(true)
+	brand          = lipgloss.NewStyle().Bold(true).Foreground(brandColor)
+	cardTitleFocus = lipgloss.NewStyle().Bold(true)
+	cardDesc       = lipgloss.NewStyle().Faint(true)
+	cardDone       = lipgloss.NewStyle().Strikethrough(true).StrikethroughSpaces(true).Faint(true)
+	dim            = lipgloss.NewStyle().Faint(true)
+	warn           = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	confirm        = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
+	confirmB       = confirm.Bold(true)
 )
+
+// cardBorderColor é a borda discreta dos cards fora de foco.
+var cardBorderColor = lipgloss.Color("#4a5568")
 
 // truncate corta pela LARGURA EM CÉLULAS, ANSI-aware: títulos chegam
 // estilizados (strike, cor do ramp) e runewidth contaria bytes de escape —
@@ -675,96 +951,64 @@ func truncate(s string, w int) string {
 	return ansi.Truncate(s, w, "…")
 }
 
-// window devolve [top, top+n) que contenha idx, dentro de [0, total).
-func window(top, n, idx, total int) int {
-	n = max(n, 1)
-	if idx < top {
-		top = idx
-	}
-	if idx >= top+n {
-		top = idx - n + 1
-	}
-	return min(max(top, 0), max(total-n, 0))
-}
+// ellipsize é truncate com nome próprio para textos sem estilo.
+func ellipsize(s string, w int) string { return truncate(s, w) }
 
-// laneView desenha uma coluna como uma faixa de largura total, com os cards
-// empilhados um por linha (título por extenso, sem colunas lado a lado).
-// budget é quantas linhas de corpo cabem nesta lane.
-func (m Model) laneView(i, w, budget int) string {
-	col := m.Board.Columns[i]
-	active := i == m.col && (m.mode == modeBrowse || m.mode == modeConfirmDelete)
-	content := w - 4
-	laneCol := m.laneColor(i)
-	headStyle := lipgloss.NewStyle().Bold(true).Foreground(laneCol)
-	focusStyle := lipgloss.NewStyle().Bold(true).Foreground(laneCol)
-
-	lines := []string{headStyle.Render(truncate(fmt.Sprintf("%s (%d)", col.Title, len(col.Cards)), content))}
-	switch {
-	case m.mode != modeBrowse && i == m.col:
-		m.ti.Width = max(content-3, 1)
-		lines = append(lines, " ✎ "+m.ti.View())
-	case len(col.Cards) == 0:
-		lines = append(lines, dim.Render("   (vazio)"))
-	default:
-		// A geometria da janela de cards vem de laneBody (a mesma que o
-		// hit-test do mouse usa).
-		top, shown, _ := m.laneBody(i, budget)
-		for j := top; j < top+shown; j++ {
-			card := col.Cards[j]
-			txt := truncate(card.Title, content-3) // " ▸ " custa 3 células
-			if card.Done {
-				txt = cardDone.Render(txt) // strike + dim: "concluído"
-			}
-			switch {
-			case active && j == m.card && m.drag != nil:
-				lines = append(lines, dim.Render(" ▸ "+txt)) // origem do arrasto
-			case active && j == m.card:
-				lines = append(lines, focusStyle.Render(" ▸ "+txt))
-			default:
-				lines = append(lines, "   "+txt) // mesmo prefixo de 3 células do foco
-			}
-		}
-		if hidden := len(col.Cards) - (top + shown); hidden > 0 {
-			lines = append(lines, dim.Render(fmt.Sprintf("    ↕ %d/%d", top+shown, len(col.Cards))))
+// wrapLines quebra o texto em até maxLines linhas de largura w; a última
+// linha ganha "…" quando sobrou texto de fora.
+func wrapLines(s string, w, maxLines int) []string {
+	s = strings.TrimSpace(s)
+	if s == "" || w <= 0 || maxLines <= 0 {
+		return nil
+	}
+	lines := strings.Split(ansi.Wrap(s, w, ""), "\n")
+	if len(lines) > maxLines {
+		lines = lines[:maxLines]
+		if w <= 1 {
+			lines[maxLines-1] = "…"
+		} else {
+			last := ansi.Truncate(lines[maxLines-1], w-1, "")
+			lines[maxLines-1] = last + "…"
 		}
 	}
-
-	style := m.laneStyle(i, active)
-	if m.drag != nil && m.drag.overCol == i && !active {
-		style = dragOverStyle // lane alvo do arrasto
-	}
-	return style.Width(w).Render(strings.Join(lines, "\n"))
+	return lines
 }
 
 // footer lista SÓ as teclas válidas agora (atalho morto treina o usuário a
 // ignorar a legenda).
 func (m Model) footer() string {
-	w := max(m.width, 30)
+	w := max(m.width, 8)
 	if m.SaveErr != nil {
 		return warn.Render(truncate("FALHOU SALVAR: "+m.SaveErr.Error()+" — alterações não estão no disco", w))
 	}
 	switch m.mode {
-	case modeNew, modeEdit, modeRenameColumn:
+	case modeNew, modeEdit:
+		line := dim.Render(truncate("Tab alterna campo · Enter confirma · Esc cancela", w))
+		if m.editErr != "" {
+			line += " " + warn.Render(truncate(m.editErr, w))
+		}
+		return line
+	case modeRenameColumn:
 		line := dim.Render(truncate("Enter confirma · Esc cancela", w))
 		if m.editErr != "" {
 			line += " " + warn.Render(truncate(m.editErr, w))
 		}
 		return line
 	case modeHelp:
-		help := "←→ coluna · ↑↓ card · Enter editar · n novo · d apagar (dd) · J/K reordenar · x concluir · r renomear coluna"
+		help := "←→ coluna · ↑↓ card · Enter editar · n novo · d apagar (dd) · J/K reordenar · r renomear coluna"
 		if n := len(m.Board.Columns); n > 1 {
 			help += fmt.Sprintf(" · 1-%d mover p/ coluna", n)
 		}
-		help += " · u desfazer · Ctrl+Y refazer · ? fechar"
+		help += " · última coluna conclui · u desfazer · Ctrl+Y refazer · ? fechar"
 		return dim.Render(truncate(help, w))
 	case modeConfirmDelete:
 		return confirmB.Render(truncate(fmt.Sprintf("Apagar %q? d confirma · qualquer outra tecla cancela", truncate(m.cards(m.col)[m.card].Title, 40)), w))
 	}
 	parts := []string{"←→ coluna", "↑↓ card", "n novo", "r renomear", "q sair"}
 	if len(m.cards(m.col)) > 0 {
-		parts = append([]string{"Enter editar", "d apagar", "x concluir", "J/K mover dentro"}, parts...)
+		parts = append([]string{"Enter editar", "d apagar", "J/K mover dentro"}, parts...)
 	}
-	if m.undo != nil && len(m.undo) > 0 {
+	if len(m.undo) > 0 {
 		parts = append(parts, "u desfazer")
 	}
 	if len(m.redo) > 0 {
@@ -780,16 +1024,70 @@ func (m Model) footer() string {
 	return line
 }
 
-func (m Model) View() string {
-	w := max(m.width, 30)
-	n := len(m.Board.Columns)
-	budget := m.laneBudget()
-	lanes := make([]string, n)
-	for i := range m.Board.Columns {
-		lanes[i] = m.laneView(i, w, budget)
+// editorView desenha o editor como caixa central, em vez de espremer dois
+// inputs dentro de uma coluna estreita.
+func (m Model) editorView() string {
+	w := max(m.width, 8)
+	label := lipgloss.NewStyle().Faint(true)
+	boxW := min(max(w-2, 8), 64)
+	inner := max(boxW-4, 1)
+	inputW := max(inner-2, 1)
+
+	title := "Novo card"
+	switch m.mode {
+	case modeEdit:
+		title = "Editar card"
+	case modeRenameColumn:
+		title = "Renomear coluna"
 	}
-	board := strings.Join(lanes, "\n")
+	m.ti.Width = inputW
+	lines := []string{
+		brand.Render(truncate(title, inner)),
+		"",
+		label.Render(truncate("Título", inner)),
+		" " + m.ti.View(),
+	}
+	if m.mode != modeRenameColumn {
+		m.tiDesc.Width = inputW
+		lines = append(lines, "",
+			label.Render(truncate("Descrição (opcional)", inner)),
+			" "+m.tiDesc.View())
+	}
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(brandColor).
+		Padding(0, 1).
+		Width(boxW - 2).
+		Render(strings.Join(lines, "\n"))
+	return lipgloss.PlaceHorizontal(w, lipgloss.Center, box)
+}
+
+func (m Model) View() string {
+	w := max(m.width, 8)
 	name := truncate(m.Board.Name, max(w-24, 8))
 	head := fmt.Sprintf("%s · %s · %s", brand.Render("kanban"), name, dim.Render("? ajuda"))
+	head = truncate(head, w)
+	if m.mode == modeNew || m.mode == modeEdit || m.mode == modeRenameColumn {
+		return head + "\n\n" + m.editorView() + "\n\n" + m.footer() + "\n"
+	}
+	if m.tooSmall() {
+		return head + "\n" + dim.Render(truncate("janela pequena — aumente o terminal", w)) + "\n" + m.footer() + "\n"
+	}
+
+	laneW, first, vis := m.laneLayout()
+	lanes := make([]string, 0, vis)
+	for p := 0; p < vis; p++ {
+		i := first + p
+		if i >= len(m.Board.Columns) {
+			break
+		}
+		lane := m.laneView(i, laneW)
+		if p < vis-1 && i+1 < len(m.Board.Columns) {
+			// espaço entre colunas, alinhado com laneLayout
+			lane = strings.ReplaceAll(lane, "\n", " \n") + " "
+		}
+		lanes = append(lanes, lane)
+	}
+	board := lipgloss.JoinHorizontal(lipgloss.Top, lanes...)
 	return head + "\n\n" + board + "\n\n" + m.footer() + "\n"
 }

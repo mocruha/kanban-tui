@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS cards (
   id INTEGER PRIMARY KEY,
   column_id INTEGER NOT NULL REFERENCES columns(id) ON DELETE CASCADE,
   position INTEGER NOT NULL, title TEXT NOT NULL,
-  done INTEGER NOT NULL DEFAULT 0,
+  description TEXT NOT NULL DEFAULT '',
   UNIQUE(column_id, position));
 `
 
@@ -71,8 +71,37 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("inicializar schema em %s: %w", path, err)
 	}
+	if err := s.migrateCards(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrar schema em %s: %w", path, err)
+	}
 	s.importLegacy(filepath.Join(filepath.Dir(path), "board.json"))
 	return s, nil
+}
+
+// migrateCards adiciona a coluna description a bancos criados por versões
+// anteriores (idempotente). Bancos novos já nascem com ela.
+func (s *Store) migrateCards() error {
+	has := func() (bool, error) {
+		var n int
+		if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info('cards') WHERE name = 'description'`).Scan(&n); err != nil {
+			return false, fmt.Errorf("inspecionar cards: %w", err)
+		}
+		return n > 0, nil
+	}
+	ok, err := has()
+	if err != nil || ok {
+		return err
+	}
+	if _, err := s.db.Exec(`ALTER TABLE cards ADD COLUMN description TEXT NOT NULL DEFAULT ''`); err != nil {
+		// Duas instâncias abrindo o banco antigo ao mesmo tempo: a outra já
+		// pode ter adicionado a coluna. Recheca antes de falhar.
+		if ok, checkErr := has(); checkErr == nil && ok {
+			return nil
+		}
+		return fmt.Errorf("adicionar description: %w", err)
+	}
+	return nil
 }
 
 // Close libera o banco.
@@ -169,12 +198,8 @@ func insertColumns(tx *sql.Tx, boardID int64, cols []Column) error {
 			return err
 		}
 		for j, card := range c.Cards {
-			done := 0
-			if card.Done {
-				done = 1
-			}
-			if _, err := tx.Exec(`INSERT INTO cards (column_id, position, title, done) VALUES (?, ?, ?, ?)`,
-				colID, j, card.Title, done); err != nil {
+			if _, err := tx.Exec(`INSERT INTO cards (column_id, position, title, description) VALUES (?, ?, ?, ?)`,
+				colID, j, card.Title, card.Description); err != nil {
 				return err
 			}
 		}
@@ -302,7 +327,7 @@ func (s *Store) LoadBoard(id int64) (*Board, error) {
 		return nil, fmt.Errorf("ler quadro %d: %w", id, err)
 	}
 	rows, err := s.db.Query(`
-		SELECT c.id, c.title, k.title, COALESCE(k.done, 0)
+		SELECT c.id, c.title, k.title, COALESCE(k.description, '')
 		FROM columns c
 		LEFT JOIN cards k ON k.column_id = c.id
 		WHERE c.board_id = ?
@@ -315,9 +340,8 @@ func (s *Store) LoadBoard(id int64) (*Board, error) {
 	for rows.Next() {
 		var colID int64
 		var colTitle string
-		var cardTitle sql.NullString
-		var done int
-		if err := rows.Scan(&colID, &colTitle, &cardTitle, &done); err != nil {
+		var cardTitle, cardDesc sql.NullString
+		if err := rows.Scan(&colID, &colTitle, &cardTitle, &cardDesc); err != nil {
 			return nil, fmt.Errorf("ler colunas de %q: %w", b.Name, err)
 		}
 		idx, ok := colByID[colID]
@@ -327,7 +351,10 @@ func (s *Store) LoadBoard(id int64) (*Board, error) {
 			b.Columns = append(b.Columns, Column{Title: colTitle, Cards: []Card{}})
 		}
 		if cardTitle.Valid {
-			b.Columns[idx].Cards = append(b.Columns[idx].Cards, Card{Title: cardTitle.String, Done: done != 0})
+			b.Columns[idx].Cards = append(b.Columns[idx].Cards, Card{
+				Title:       cardTitle.String,
+				Description: cardDesc.String,
+			})
 		}
 	}
 	if err := rows.Err(); err != nil {

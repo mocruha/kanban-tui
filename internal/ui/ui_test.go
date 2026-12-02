@@ -3,15 +3,16 @@ package ui
 import (
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/lucasb-eyer/go-colorful"
 	"github.com/mattn/go-runewidth"
+	"github.com/muesli/termenv"
 
 	"kanban/internal/store"
 )
@@ -25,6 +26,8 @@ func k(s string) tea.Msg {
 		return tea.KeyMsg{Type: tea.KeyEnter}
 	case "esc":
 		return tea.KeyMsg{Type: tea.KeyEscape}
+	case "tab":
+		return tea.KeyMsg{Type: tea.KeyTab}
 	case "up":
 		return tea.KeyMsg{Type: tea.KeyUp}
 	case "down":
@@ -132,6 +135,24 @@ func TestAddCardByTyping(t *testing.T) {
 	if m.col != 0 || m.card != 0 {
 		t.Errorf("cursor deveria apontar p/ o card novo (0,0), obtive (%d,%d)", m.col, m.card)
 	}
+}
+
+func TestAddCardWithDescriptionViaTab(t *testing.T) {
+	m := send(t, newTestModel(), "n")
+	m = send(t, m, "t", "i", "t", "u", "l", "o")
+	m = send(t, m, "tab")
+	m = send(t, m, "d", "e", "s", "c")
+	m = send(t, m, "enter")
+	got := m.cards(0)
+	if len(got) != 1 || got[0].Title != "titulo" || got[0].Description != "desc" {
+		t.Fatalf("card com descrição: %#v", got)
+	}
+	// Reabrir o editor pré-carrega os dois campos.
+	m = send(t, m, "enter")
+	if m.ti.Value() != "titulo" || m.tiDesc.Value() != "desc" {
+		t.Errorf("prefill: título=%q descrição=%q", m.ti.Value(), m.tiDesc.Value())
+	}
+	m = send(t, m, "esc")
 }
 
 func TestAddEmptyTitleDiscarded(t *testing.T) {
@@ -334,7 +355,7 @@ func TestViewContents(t *testing.T) {
 	m = send(t, m, "esc")      // volta a browse
 	m.ti.SetValue("digitando") // (render do input é coberto em TestViewEditorVisible)
 	view := m.View()
-	for _, want := range []string{"A Fazer", "Fazendo", "Feito", "▸", "mover", "…"} {
+	for _, want := range []string{"A Fazer (1)", "Fazendo (0)", "Feito (0)", "mover", "…"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("View deveria conter %q. View:\n%s", want, view)
 		}
@@ -606,60 +627,42 @@ func TestRenameColumn(t *testing.T) {
 	}
 }
 
-func TestToggleDonePersistsAndUndo(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "kanban.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	b, err := st.CreateBoard("p", 3)
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestLastColumnDoneAutomatically(t *testing.T) {
+	// Força ANSI nos estilos para distinguir o texto tachado no View.
+	old := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(old)
+
+	b := store.Default()
 	b.Columns[0].Cards = []store.Card{{Title: "a"}}
 	m := New(b)
-
-	m = send(t, m, "x") // conclui
-	if !m.Board.Columns[0].Cards[0].Done {
-		t.Fatal("x deveria marcar Done")
+	if m.doneCol(0) {
+		t.Fatal("A Fazer não é coluna concluída")
 	}
-	if !m.Changed {
-		t.Error("toggle deveria marcar Changed")
-	}
-	if err := st.SaveBoard(m.Board); err != nil {
-		t.Fatal(err)
-	}
-	got, err := st.LoadBoard(b.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !got.Columns[0].Cards[0].Done {
-		t.Error("done deveria sobreviver a save+load")
+	if !m.doneCol(2) {
+		t.Fatal("a última coluna deveria ser concluída")
 	}
 
-	m = send(t, m, "x") // devolve
-	if m.Board.Columns[0].Cards[0].Done {
-		t.Error("segundo x deveria desmarcar")
+	m = send(t, m, "3") // move para a última coluna: conclui sozinho
+	if m.col != 2 || len(m.cards(2)) != 1 {
+		t.Fatalf("card deveria estar em Feito: col=%d %#v", m.col, m.cards(2))
 	}
-	m = send(t, m, "x", "x") // marca de novo
-	m = send(t, m, "u")      // undo do último toggle → volta a true? pushUndo antes do toggle: u restaura estado com Done=true...
-	if m.Board.Columns[0].Cards[0].Done != true {
-		t.Error("undo do toggle deveria restaurar o estado anterior (Done=true)")
+	if !m.doneCol(m.col) {
+		t.Fatal("a coluna focada deveria ser a concluída")
 	}
-	m = send(t, m, "u") // desfaz o primeiro toggle da sequência (Done=false→...=false)
-	if m.Board.Columns[0].Cards[0].Done {
-		t.Error("undo adicional deveria devolver Done=false")
-	}
-	m = send(t, m, "ctrl+y") // redo
-	if !m.Board.Columns[0].Cards[0].Done {
-		t.Error("redo deveria refazer o toggle")
+	if !strings.Contains(m.View(), cardDone.Render("a")) {
+		t.Errorf("card na última coluna deveria renderizar tachado:\n%s", m.View())
 	}
 
-	// coluna vazia: no-op sem save
-	m2 := New(b)
-	m2 = send(t, m2, "right")
-	if _, cmd := m2.Update(k("x")); cmd != nil {
-		t.Error("x em coluna vazia não deveria pedir save")
+	m = send(t, m, "u") // undo devolve o card a A Fazer
+	if m.col != 0 || len(m.cards(0)) != 1 {
+		t.Fatalf("undo deveria devolver o card: col=%d %#v", m.col, m.cards(0))
+	}
+	if m.doneCol(m.col) {
+		t.Fatal("A Fazer não deveria ser concluída após o undo")
+	}
+	if strings.Contains(m.View(), cardDone.Render("a")) {
+		t.Errorf("fora da última coluna o card não deveria estar tachado:\n%s", m.View())
 	}
 }
 
@@ -669,9 +672,9 @@ func mouse(action tea.MouseAction, button tea.MouseButton, x, y int) tea.Msg {
 }
 
 // geomModel fixa o tamanho da tela para geometria determinística:
-// visibleRows = 24-4 = 20, 3 lanes → budget = (20-2-9)/3 = 3.
-// Layout: y0=2; lane0 (2 cards): corpo em y 4-5, fim em 6; lane1 começa em 8
-// (borda 8, header 9, card em 10); lane2 começa em 14.
+// visibleRows = 24-4 = 20; 3 colunas lado a lado → laneW = (80-2)/3 = 26.
+// Linhas: 0 cabeçalho, 1 branco, 2 borda da lane, 3 título, 4 régua,
+// 5 topo da 1ª caixa, 6 texto, 7 base; a 2ª caixa começa em 8.
 func geomModel(t *testing.T, cols ...[]string) Model {
 	t.Helper()
 	b := store.Default()
@@ -683,24 +686,72 @@ func geomModel(t *testing.T, cols ...[]string) Model {
 	m := New(b)
 	cur, _ := m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m = cur.(Model)
-	if got := m.laneBudget(); got != 3 {
-		t.Fatalf("budget esperado 3, obtive %d", got)
+	if laneW, _, vis := m.laneLayout(); laneW != 26 || vis != 3 {
+		t.Fatalf("layout esperado (26, 3), obtive (%d, %d)", laneW, vis)
 	}
 	return m
 }
 
+func TestSmallWindowDoesNotOverflow(t *testing.T) {
+	b := store.Default()
+	for i := range 8 {
+		b.Columns[i%3].Cards = append(b.Columns[i%3].Cards, store.Card{Title: fmt.Sprintf("tarefa %02d", i)})
+	}
+	for _, sz := range [][2]int{{24, 10}, {20, 7}, {20, 6}, {12, 5}} {
+		m := New(b)
+		cur, _ := m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		m = cur.(Model)
+		lines := strings.Split(strings.TrimRight(m.View(), "\n"), "\n")
+		if len(lines) > sz[1] {
+			t.Errorf("%dx%d: View com %d linhas vazou da tela:\n%s", sz[0], sz[1], len(lines), m.View())
+		}
+		for _, line := range lines {
+			if w := ansi.StringWidth(line); w > sz[0] {
+				t.Errorf("%dx%d: linha com %d células: %q", sz[0], sz[1], w, line)
+			}
+		}
+	}
+	m := New(b)
+	cur, _ := m.Update(tea.WindowSizeMsg{Width: 24, Height: 10})
+	m = cur.(Model)
+	if !strings.Contains(m.View(), "tarefa") {
+		t.Errorf("algum card deveria continuar visível:\n%s", m.View())
+	}
+}
+
+func TestNarrowColumnsScrollHorizontally(t *testing.T) {
+	b := &store.Board{Columns: []store.Column{}}
+	for i, title := range store.DefaultTitles(6) {
+		col := store.Column{Title: title, Cards: []store.Card{}}
+		if i == 5 {
+			col.Cards = []store.Card{{Title: "último"}}
+		}
+		b.Columns = append(b.Columns, col)
+	}
+	m := New(b)
+	m.width = 80
+	m.col = 5
+	view := m.View()
+	if !strings.Contains(view, "Coluna 6 (1)") || !strings.Contains(view, "último") {
+		t.Errorf("a coluna focada deveria estar visível no scroll horizontal:\n%s", view)
+	}
+	if strings.Contains(view, "A Fazer (0)") {
+		t.Errorf("colunas fora da viewport não deveriam aparecer:\n%s", view)
+	}
+}
+
 func TestMouseTargetGeometry(t *testing.T) {
 	m := geomModel(t, []string{"a", "b"}, []string{"x"}, nil)
-	if col, idx, kind := m.mouseTarget(10, 4); kind != hitCard || col != 0 || idx != 0 {
+	if col, idx, kind := m.mouseTarget(10, 6); kind != hitCard || col != 0 || idx != 0 {
 		t.Errorf("card 'a': queria (0,0,card), obtive (%d,%d,%d)", col, idx, kind)
 	}
-	if col, idx, kind := m.mouseTarget(10, 5); kind != hitCard || idx != 1 {
+	if col, idx, kind := m.mouseTarget(10, 9); kind != hitCard || idx != 1 {
 		t.Errorf("card 'b': queria (_,1,card), obtive (%d,%d,%d)", col, idx, kind)
 	}
-	if col, idx, kind := m.mouseTarget(10, 9); kind != hitLane || col != 1 {
+	if col, idx, kind := m.mouseTarget(30, 3); kind != hitLane || col != 1 {
 		t.Errorf("header da lane 1: queria (1,_,lane), obtive (%d,%d,%d)", col, idx, kind)
 	}
-	if _, idx, kind := m.mouseTarget(10, 10); kind != hitCard || idx != 0 {
+	if _, idx, kind := m.mouseTarget(30, 6); kind != hitCard || idx != 0 {
 		t.Errorf("card 'x': queria (_,0,card), obtive (%d,%d,%d)", 0, idx, kind)
 	}
 	if _, _, kind := m.mouseTarget(10, 0); kind != hitNone { // cabeçalho do app
@@ -709,28 +760,31 @@ func TestMouseTargetGeometry(t *testing.T) {
 	if _, _, kind := m.mouseTarget(10, 100); kind != hitNone { // abaixo do quadro
 		t.Errorf("y=100 deveria ser hitNone, obtive %d", kind)
 	}
-	if _, _, kind := m.mouseTarget(900, 4); kind != hitNone { // fora da largura
+	if _, _, kind := m.mouseTarget(900, 6); kind != hitNone { // fora da largura
 		t.Errorf("x grande deveria ser hitNone, obtive %d", kind)
+	}
+	if _, _, kind := m.mouseTarget(26, 6); kind != hitNone { // corredor entre lanes
+		t.Errorf("x no espaço entre colunas deveria ser hitNone, obtive %d", kind)
 	}
 }
 
 func TestMouseDragMoveAndUndo(t *testing.T) {
 	m := geomModel(t, []string{"a", "b"}, []string{"x"}, nil)
 	m = send(t, m, "q") // (o send do teste ignora msgs não-chave; mantém estado)
-	// press sobre 'b' (lane 0, y=5)
-	cur, _ := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 5))
+	// press sobre 'b' (lane 0, y=9)
+	cur, _ := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 9))
 	m = cur.(Model)
 	if m.drag == nil || m.drag.srcCol != 0 || m.drag.srcCard != 1 {
 		t.Fatalf("press deveria iniciar drag: %+v", m.drag)
 	}
-	// motion até o header da lane 1 (y=9)
-	cur, _ = m.Update(mouse(tea.MouseActionMotion, tea.MouseButtonLeft, 10, 9))
+	// motion até o header da lane 1 (y=3)
+	cur, _ = m.Update(mouse(tea.MouseActionMotion, tea.MouseButtonLeft, 30, 3))
 	m = cur.(Model)
 	if m.drag.overCol != 1 {
 		t.Errorf("motion: overCol deveria ser 1, obtive %d", m.drag.overCol)
 	}
-	// release no fim da lane 1 (hitLane) → 'b' vai para o fim
-	cur, cmd := m.Update(mouse(tea.MouseActionRelease, tea.MouseButtonLeft, 10, 9))
+	// release no cabeçalho da lane 1 (hitLane) → 'b' vai para o fim
+	cur, cmd := m.Update(mouse(tea.MouseActionRelease, tea.MouseButtonLeft, 30, 3))
 	m = cur.(Model)
 	if cmd == nil {
 		t.Fatal("drop deveria pedir save")
@@ -753,7 +807,7 @@ func TestMouseDragMoveAndUndo(t *testing.T) {
 
 func TestMouseDragReleaseOutsideIsNoOp(t *testing.T) {
 	m := geomModel(t, []string{"a"}, []string{"x"}, nil)
-	cur, _ := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 4))
+	cur, _ := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 6))
 	m = cur.(Model)
 	cur, cmd := m.Update(mouse(tea.MouseActionRelease, tea.MouseButtonLeft, 10, 100))
 	m = cur.(Model)
@@ -770,9 +824,9 @@ func TestMouseDragReleaseOutsideIsNoOp(t *testing.T) {
 
 func TestMouseDragReorderSameColumn(t *testing.T) {
 	m := geomModel(t, []string{"a", "b", "c"}, nil, nil)
-	cur, _ := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 4)) // 'a'
+	cur, _ := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 6)) // 'a'
 	m = cur.(Model)
-	cur, cmd := m.Update(mouse(tea.MouseActionRelease, tea.MouseButtonLeft, 10, 6)) // linha do 'c'
+	cur, cmd := m.Update(mouse(tea.MouseActionRelease, tea.MouseButtonLeft, 10, 12)) // texto do 'c'
 	m = cur.(Model)
 	if cmd == nil {
 		t.Fatal("reorder deveria pedir save")
@@ -799,34 +853,43 @@ func TestMouseWheelScrollsNoSave(t *testing.T) {
 	for i := range 10 {
 		many = append(many, fmt.Sprintf("m%02d", i))
 	}
-	m := geomModel(t, many, nil, nil)
-	cur, cmd := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonWheelDown, 10, 5))
+	// Coluna 1 (não focada) rola; a coluna focada move o cursor.
+	m := geomModel(t, nil, many, nil)
+	cur, cmd := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonWheelDown, 30, 6))
 	m = cur.(Model)
 	if cmd != nil {
 		t.Error("wheel não deveria pedir save")
 	}
-	if m.scroll[0] != 1 {
-		t.Errorf("wheel down deveria rolar p/ baixo, scroll=%d", m.scroll[0])
+	if m.scroll[1] != 1 {
+		t.Errorf("wheel down deveria rolar p/ baixo, scroll=%d", m.scroll[1])
 	}
-	cur, _ = m.Update(mouse(tea.MouseActionPress, tea.MouseButtonWheelUp, 10, 5))
+	cur, _ = m.Update(mouse(tea.MouseActionPress, tea.MouseButtonWheelUp, 30, 6))
 	m = cur.(Model)
-	if m.scroll[0] != 0 {
-		t.Errorf("wheel up deveria voltar, scroll=%d", m.scroll[0])
+	if m.scroll[1] != 0 {
+		t.Errorf("wheel up deveria voltar, scroll=%d", m.scroll[1])
 	}
 	// wheel no fim da lista: clampa
 	for range 20 {
-		cur, _ = m.Update(mouse(tea.MouseActionPress, tea.MouseButtonWheelDown, 10, 5))
+		cur, _ = m.Update(mouse(tea.MouseActionPress, tea.MouseButtonWheelDown, 30, 6))
 		m = cur.(Model)
 	}
-	if m.scroll[0] != 9 {
-		t.Errorf("clamp: queria 9, obtive %d", m.scroll[0])
+	if m.scroll[1] != 9 {
+		t.Errorf("clamp: queria 9, obtive %d", m.scroll[1])
+	}
+
+	// Na coluna focada a roda move o cursor (render mantém o foco à vista).
+	m.col, m.card = 1, 0
+	cur, _ = m.Update(mouse(tea.MouseActionPress, tea.MouseButtonWheelDown, 30, 6))
+	m = cur.(Model)
+	if m.card != 1 {
+		t.Errorf("roda na coluna focada deveria mover o cursor, card=%d", m.card)
 	}
 }
 
 func TestMouseIgnoredOutsideBrowse(t *testing.T) {
 	m := geomModel(t, []string{"a"}, nil, nil)
 	m = send(t, m, "n") // modo editor
-	cur, cmd := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 4))
+	cur, cmd := m.Update(mouse(tea.MouseActionPress, tea.MouseButtonLeft, 10, 6))
 	m = cur.(Model)
 	if cmd != nil || m.drag != nil || m.col != 0 {
 		t.Error("mouse deveria ser ignorado no editor")
@@ -875,13 +938,17 @@ func TestTruncateANSIAware(t *testing.T) {
 }
 
 func TestViewDoneCardKeepsWidth(t *testing.T) {
-	b := store.Default()
-	b.Columns[0].Cards = []store.Card{{Title: "um título bem comprido para cortar", Done: true}}
+	// Uma única coluna (a última) é concluída: o texto tachado continua
+	// ocupando exatamente a largura da coluna.
+	b := &store.Board{Columns: []store.Column{
+		{Title: "Feito", Cards: []store.Card{{Title: "um título bem comprido para cortar"}}},
+	}}
 	m := New(b)
 	m.width = 40
+	m.visibleRows = 18
 	for _, line := range strings.Split(m.View(), "\n") {
-		if w := ansi.StringWidth(line); w > 42 {
-			t.Errorf("linha com %d células (limite 42): %q", w, line)
+		if w := ansi.StringWidth(line); w > 40 {
+			t.Errorf("linha com %d células (limite 40): %q", w, line)
 		}
 	}
 }

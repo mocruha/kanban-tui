@@ -12,7 +12,9 @@ TUI kanban pessoal em Go (Bubble Tea + Lip Gloss), SQLite como storage.
 ## Pegadinhas
 - `Update` não faz I/O: gravação sai por `SaveMsg` + `SetSaveDst` (main grava em goroutine ordenada).
 - Coordenadas de `tea.MouseMsg` são 0-based (o parser SGR já subtrai 1).
-- Hit-test do mouse espelha `laneView` pelo helper `laneBody`, nunca duplica geometria.
+- Hit-test do mouse espelha `laneView` pelos helpers `laneLayout`/`laneCards`, nunca duplica geometria.
+- Colunas ficam lado a lado; `visibleRows` é a altura real do quadro e a viewport rola na horizontal quando as colunas não cabem.
+- "Concluído" é derivado da posição: card na última coluna é sempre tachado; não existe flag manual.
 - `truncate`/largura usam `x/ansi` (ANSI-aware); `runewidth` conta bytes de escape e desalinha texto estilizado.
 
 ## Ações que exigem confirmação
