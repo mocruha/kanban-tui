@@ -64,6 +64,86 @@ func newTestModel() Model {
 	return New(store.Default())
 }
 
+// reloadBoard monta um quadro mínimo com versão própria para os testes de
+// recarga externa.
+func reloadBoard(version int64, cards ...string) *store.Board {
+	cs := make([]store.Card, len(cards))
+	for i, title := range cards {
+		cs[i] = store.Card{Title: title}
+	}
+	return &store.Board{
+		ID: 1, Name: "dia", Version: version,
+		Columns: []store.Column{
+			{Title: "A Fazer", Cards: cs},
+			{Title: "Fazendo", Cards: []store.Card{}},
+		},
+	}
+}
+
+func TestReloadAppliesAndPreservesCursor(t *testing.T) {
+	m := New(reloadBoard(1, "a", "b"))
+	m.col, m.card = 0, 1 // focado em "b"
+
+	next, _ := m.Update(ReloadMsg{Board: reloadBoard(2, "a", "b", "c")})
+	got := next.(Model)
+	if got.Board.Version != 2 || len(got.Board.Columns[0].Cards) != 3 {
+		t.Fatalf("quadro deveria ter recarregado: %#v", got.Board)
+	}
+	if got.col != 0 || got.card != 1 || got.Board.Columns[0].Cards[got.card].Title != "b" {
+		t.Fatalf("cursor deveria seguir o título b: col=%d card=%d", got.col, got.card)
+	}
+}
+
+func TestReloadIgnoredWhenDirtyOrEditing(t *testing.T) {
+	cases := map[string]func(*Model){
+		"dirty":  func(m *Model) { m.dirty = true },
+		"editor": func(m *Model) { m.mode = modeEdit },
+	}
+	for name, setup := range cases {
+		t.Run(name, func(t *testing.T) {
+			m := New(reloadBoard(1, "a"))
+			setup(&m)
+			next, _ := m.Update(ReloadMsg{Board: reloadBoard(2, "a", "b")})
+			got := next.(Model)
+			if got.Board.Version != 1 {
+				t.Fatalf("recarga não pode atropelar estado local: versão %d", got.Board.Version)
+			}
+		})
+	}
+}
+
+func TestReloadIgnoresSameVersionAndClearsUndo(t *testing.T) {
+	m := New(reloadBoard(1, "a"))
+	next, _ := m.Update(ReloadMsg{Board: reloadBoard(1, "a", "b")})
+	if got := next.(Model); len(got.Board.Columns[0].Cards) != 1 {
+		t.Fatal("mesma versão não deve recarregar")
+	}
+
+	m.undo = []snapshot{{}}
+	next, _ = m.Update(ReloadMsg{Board: reloadBoard(2, "a", "b")})
+	if got := next.(Model); len(got.undo) != 0 {
+		t.Fatal("recarga externa deve descartar o undo")
+	}
+}
+
+func TestSaveResultAdoptsVersion(t *testing.T) {
+	m := New(reloadBoard(1, "a"))
+	next, _ := m.Update(SaveResultMsg{Version: 7})
+	if got := next.(Model); got.Board.Version != 7 {
+		t.Fatalf("SaveResultMsg deveria adotar a versão gravada: %d", got.Board.Version)
+	}
+}
+
+func TestPollOnlyWithReloader(t *testing.T) {
+	b := reloadBoard(1, "a")
+	if New(b).Init() != nil {
+		t.Error("sem reloader não deveria pollar")
+	}
+	if New(b).WithReload(func() (*store.Board, error) { return b, nil }).Init() == nil {
+		t.Error("com reloader deveria agendar o primeiro poll")
+	}
+}
+
 func TestNavigationArrows(t *testing.T) {
 	m := newTestModel()
 	m = send(t, m, "right") // → troca de lane
@@ -982,6 +1062,49 @@ func TestTruncateANSIAware(t *testing.T) {
 	short := cardDone.Render("ok")
 	if truncate(short, 10) != short {
 		t.Errorf("truncate não deveria tocar em texto que cabe: %q", truncate(short, 10))
+	}
+}
+
+func TestNewCardRejectsDuplicateTitle(t *testing.T) {
+	b := &store.Board{Columns: []store.Column{
+		{Title: "A Fazer", Cards: []store.Card{{Title: "a"}}},
+		{Title: "Feito", Cards: []store.Card{}},
+	}}
+	m := New(b)
+	m.mode = modeNew
+	m.editingIdx = -1
+	m.openEditor("", "")
+	m.ti.SetValue("a")
+
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	got := next.(Model)
+	if got.mode != modeNew || got.editErr == "" {
+		t.Fatalf("criar título duplicado deveria manter o editor com erro: mode=%v err=%q", got.mode, got.editErr)
+	}
+	if len(got.Board.Columns[0].Cards) != 1 {
+		t.Fatalf("nada deveria ser criado: %#v", got.Board.Columns[0].Cards)
+	}
+}
+
+func TestEditCardRejectsDuplicateTitle(t *testing.T) {
+	b := &store.Board{Columns: []store.Column{
+		{Title: "A Fazer", Cards: []store.Card{{Title: "a"}, {Title: "b"}}},
+		{Title: "Feito", Cards: []store.Card{}},
+	}}
+	m := New(b)
+	m.col, m.card = 0, 1
+	m.mode = modeEdit
+	m.editingIdx = 1
+	m.openEditor("b", "")
+	m.ti.SetValue("a")
+
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	got := next.(Model)
+	if got.mode != modeEdit || got.editErr == "" {
+		t.Fatalf("renomear para título existente deveria manter o editor com erro: mode=%v err=%q", got.mode, got.editErr)
+	}
+	if got.Board.Columns[0].Cards[1].Title != "b" {
+		t.Fatalf("card não deveria ser renomeado: %#v", got.Board.Columns[0].Cards)
 	}
 }
 
