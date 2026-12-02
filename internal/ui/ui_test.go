@@ -446,6 +446,49 @@ func TestScrollKeepsFocusVisible(t *testing.T) {
 	}
 }
 
+func TestMoveToMiddleColumnKeepsWindowFilled(t *testing.T) {
+	var many []string
+	for i := range 8 {
+		many = append(many, fmt.Sprintf("m%02d", i))
+	}
+	m := geomModel(t, []string{"mover"}, many, nil)
+	m = send(t, m, "2") // foca "mover" e move para o fim da coluna do meio
+
+	view := m.View()
+	if !strings.Contains(view, "mover") {
+		t.Fatalf("card movido deveria estar visível:\n%s", view)
+	}
+	for _, want := range []string{"m04", "m05"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("card %q caberia na janela e deveria aparecer:\n%s", want, view)
+		}
+	}
+}
+
+func TestArrowAtWindowBottomMovesSelector(t *testing.T) {
+	var many []string
+	for i := range 8 {
+		many = append(many, fmt.Sprintf("m%02d", i))
+	}
+	m := geomModel(t, []string{"mover"}, many, nil)
+	m = send(t, m, "2")
+	top := m.scroll[1]
+
+	m = send(t, m, "up")
+	if m.card != 7 {
+		t.Fatalf("cursor deveria subir para o card 7, obtive %d", m.card)
+	}
+	if m.scroll[1] != top {
+		t.Errorf("a janela não deveria rolar: topo %d -> %d", top, m.scroll[1])
+	}
+	view := m.View()
+	for _, want := range []string{"m04", "m07"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("card %q deveria continuar visível:\n%s", want, view)
+		}
+	}
+}
+
 func TestReorderWithinColumn(t *testing.T) {
 	m := seededModel(t, "a", "b", "c")
 	m = send(t, m, "down", "J") // "b" desce
@@ -868,13 +911,18 @@ func TestMouseWheelScrollsNoSave(t *testing.T) {
 	if m.scroll[1] != 0 {
 		t.Errorf("wheel up deveria voltar, scroll=%d", m.scroll[1])
 	}
-	// wheel no fim da lista: clampa
+	// wheel no fim da lista: a janela enche até o topo útil, sem esconder
+	// cards anteriores nem deixar buraco, e para de avançar além disso.
 	for range 20 {
 		cur, _ = m.Update(mouse(tea.MouseActionPress, tea.MouseButtonWheelDown, 30, 6))
 		m = cur.(Model)
 	}
-	if m.scroll[1] != 9 {
-		t.Errorf("clamp: queria 9, obtive %d", m.scroll[1])
+	view := m.View()
+	if !strings.Contains(view, "m09") {
+		t.Errorf("último card deveria continuar visível:\n%s", view)
+	}
+	if !strings.Contains(view, "m05") {
+		t.Errorf("roda no fim não deveria esconder os cards que cabem:\n%s", view)
 	}
 
 	// Na coluna focada a roda move o cursor (render mantém o foco à vista).
