@@ -597,8 +597,12 @@ func TestMoveCardAndVersion(t *testing.T) {
 	if err != nil || moved {
 		t.Fatalf("mover para a mesma coluna é no-op: moved=%v err=%v", moved, err)
 	}
-	if v, _ := s.BoardVersion(got.ID); v != got.Version {
-		t.Fatalf("no-op não pode versionar: %d != %d", v, got.Version)
+	again, err := s.LoadBoardByName("dia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Version != got.Version {
+		t.Fatalf("no-op não pode versionar: %d != %d", again.Version, got.Version)
 	}
 }
 

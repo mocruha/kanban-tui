@@ -480,19 +480,6 @@ func (s *Store) LoadBoardByName(name string) (*Board, error) {
 	return s.LoadBoard(id)
 }
 
-// BoardVersion devolve a versão atual do quadro (consulta barata do polling
-// da TUI).
-func (s *Store) BoardVersion(id int64) (int64, error) {
-	var v int64
-	if err := s.db.QueryRow(`SELECT version FROM boards WHERE id = ?`, id).Scan(&v); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, fmt.Errorf("quadro %d não existe", id)
-		}
-		return 0, fmt.Errorf("ler versão do quadro %d: %w", id, err)
-	}
-	return v, nil
-}
-
 // EnsureBoard cria o quadro com os títulos dados se ele não existir e devolve
 // o quadro (existente ou novo) + se foi criado. A inserção e as colunas vão
 // na mesma transação: dois agentes pedindo o quadro do dia ao mesmo tempo
