@@ -20,6 +20,7 @@ const maxLegacySize = 10 << 20 // 10 MiB
 const schema = `
 CREATE TABLE IF NOT EXISTS boards (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+  version INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS columns (
   id INTEGER PRIMARY KEY,
@@ -36,8 +37,9 @@ CREATE TABLE IF NOT EXISTS cards (
 
 // BoardInfo é o resumo de um quadro para a lista do menu.
 type BoardInfo struct {
-	ID   int64
-	Name string
+	ID      int64
+	Name    string
+	Version int64
 }
 
 // Store dá acesso a vários quadros em um arquivo SQLite.
@@ -71,12 +73,41 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("inicializar schema em %s: %w", path, err)
 	}
+	if err := s.migrateVersion(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrar schema em %s: %w", path, err)
+	}
 	if err := s.migrateCards(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrar schema em %s: %w", path, err)
 	}
 	s.importLegacy(filepath.Join(filepath.Dir(path), "board.json"))
 	return s, nil
+}
+
+// migrateVersion adiciona a coluna version a bancos criados por versões
+// anteriores (idempotente). Bancos novos já nascem com ela.
+func (s *Store) migrateVersion() error {
+	has := func() (bool, error) {
+		var n int
+		if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info('boards') WHERE name = 'version'`).Scan(&n); err != nil {
+			return false, fmt.Errorf("inspecionar boards: %w", err)
+		}
+		return n > 0, nil
+	}
+	ok, err := has()
+	if err != nil || ok {
+		return err
+	}
+	if _, err := s.db.Exec(`ALTER TABLE boards ADD COLUMN version INTEGER NOT NULL DEFAULT 0`); err != nil {
+		// Duas instâncias abrindo o banco antigo ao mesmo tempo: a outra já
+		// pode ter adicionado a coluna. Recheca antes de falhar.
+		if ok, checkErr := has(); checkErr == nil && ok {
+			return nil
+		}
+		return fmt.Errorf("adicionar version: %w", err)
+	}
+	return nil
 }
 
 // migrateCards adiciona a coluna description a bancos criados por versões
@@ -219,7 +250,7 @@ func isConstraint(err error) bool {
 
 // ListBoards retorna os quadros por ordem de criação.
 func (s *Store) ListBoards() ([]BoardInfo, error) {
-	rows, err := s.db.Query(`SELECT id, name FROM boards ORDER BY id`)
+	rows, err := s.db.Query(`SELECT id, name, version FROM boards ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("listar quadros: %w", err)
 	}
@@ -227,7 +258,7 @@ func (s *Store) ListBoards() ([]BoardInfo, error) {
 	var out []BoardInfo
 	for rows.Next() {
 		var b BoardInfo
-		if err := rows.Scan(&b.ID, &b.Name); err != nil {
+		if err := rows.Scan(&b.ID, &b.Name, &b.Version); err != nil {
 			return nil, fmt.Errorf("listar quadros: %w", err)
 		}
 		out = append(out, b)
@@ -320,7 +351,7 @@ func decodeLegacyColumns(data []byte) ([]Column, error) {
 // LoadBoard lê o quadro id com colunas e cards na ordem gravada.
 func (s *Store) LoadBoard(id int64) (*Board, error) {
 	b := &Board{ID: id}
-	if err := s.db.QueryRow(`SELECT name FROM boards WHERE id = ?`, id).Scan(&b.Name); err != nil {
+	if err := s.db.QueryRow(`SELECT name, version FROM boards WHERE id = ?`, id).Scan(&b.Name, &b.Version); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, fmt.Errorf("quadro %d não existe", id)
 		}
@@ -388,26 +419,274 @@ func validateColumns(cols []Column) error {
 // SaveBoard reescreve colunas e cards do quadro (delete + insert na mesma
 // transação; idempotente). O nome do quadro não muda por aqui.
 func (s *Store) SaveBoard(b *Board) error {
+	_, err := s.SaveBoardVersion(b)
+	return err
+}
+
+// SaveBoardVersion é SaveBoard devolvendo a versão gravada. Quem grava em
+// segundo plano usa o retorno para não recarregar a própria escrita.
+func (s *Store) SaveBoardVersion(b *Board) (int64, error) {
 	if b.ID == 0 {
-		return errors.New("salvar quadro sem id")
+		return 0, errors.New("salvar quadro sem id")
 	}
 	if err := validateColumns(b.Columns); err != nil {
-		return err
+		return 0, err
 	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`DELETE FROM columns WHERE board_id = ?`, b.ID); err != nil {
+		tx.Rollback()
+		return 0, fmt.Errorf("limpar colunas de %q: %w", b.Name, err)
+	}
+	if err := insertColumns(tx, b.ID, b.Columns); err != nil {
+		tx.Rollback()
+		return 0, fmt.Errorf("gravar colunas de %q: %w", b.Name, err)
+	}
+	version, err := bumpVersion(tx, b.ID)
+	if err != nil {
+		tx.Rollback()
+		return 0, fmt.Errorf("versionar quadro %q: %w", b.Name, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("gravar quadro %q: %w", b.Name, err)
+	}
+	return version, nil
+}
+
+// bumpVersion incrementa a versão do quadro e devolve o valor novo.
+func bumpVersion(tx *sql.Tx, boardID int64) (int64, error) {
+	if _, err := tx.Exec(`UPDATE boards SET version = version + 1 WHERE id = ?`, boardID); err != nil {
+		return 0, err
+	}
+	var v int64
+	if err := tx.QueryRow(`SELECT version FROM boards WHERE id = ?`, boardID).Scan(&v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+// LoadBoardByName carrega o quadro pelo nome.
+func (s *Store) LoadBoardByName(name string) (*Board, error) {
+	var id int64
+	err := s.db.QueryRow(`SELECT id FROM boards WHERE name = ?`, name).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("quadro %q não existe", name)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("procurar quadro %q: %w", name, err)
+	}
+	return s.LoadBoard(id)
+}
+
+// BoardVersion devolve a versão atual do quadro (consulta barata do polling
+// da TUI).
+func (s *Store) BoardVersion(id int64) (int64, error) {
+	var v int64
+	if err := s.db.QueryRow(`SELECT version FROM boards WHERE id = ?`, id).Scan(&v); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, fmt.Errorf("quadro %d não existe", id)
+		}
+		return 0, fmt.Errorf("ler versão do quadro %d: %w", id, err)
+	}
+	return v, nil
+}
+
+// EnsureBoard cria o quadro com os títulos dados se ele não existir e devolve
+// o quadro (existente ou novo) + se foi criado. A inserção e as colunas vão
+// na mesma transação: dois agentes pedindo o quadro do dia ao mesmo tempo
+// produzem um quadro só.
+func (s *Store) EnsureBoard(name string, titles []string) (*Board, bool, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return nil, false, errors.New("nome do quadro vazio")
+	}
+	if len(titles) == 0 {
+		titles = DefaultTitles(3)
+	}
+	titles = append([]string(nil), titles...)
+	for i := range titles {
+		titles[i] = strings.TrimSpace(titles[i])
+	}
+	if err := validateColumns(emptyBoard(titles)); err != nil {
+		return nil, false, err
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, false, err
+	}
+	res, err := tx.Exec(`INSERT INTO boards (name) VALUES (?) ON CONFLICT(name) DO NOTHING`, name)
+	if err != nil {
+		tx.Rollback()
+		return nil, false, fmt.Errorf("criar quadro %q: %w", name, err)
+	}
+	created, err := res.RowsAffected()
+	if err != nil {
+		tx.Rollback()
+		return nil, false, err
+	}
+	if created > 0 {
+		id, err := res.LastInsertId()
+		if err != nil {
+			tx.Rollback()
+			return nil, false, err
+		}
+		if err := insertColumns(tx, id, emptyBoard(titles)); err != nil {
+			tx.Rollback()
+			return nil, false, fmt.Errorf("criar colunas de %q: %w", name, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, fmt.Errorf("criar quadro %q: %w", name, err)
+	}
+	b, err := s.LoadBoardByName(name)
+	if err != nil {
+		return nil, false, err
+	}
+	return b, created > 0, nil
+}
+
+// AddCard acrescenta um card ao fim da coluna. Título repetido no quadro é
+// recusado (a TUI também recusa): o título é a chave usada pela CLI.
+func (s *Store) AddCard(boardName, columnTitle, title, desc string) error {
+	boardName = strings.TrimSpace(boardName)
+	columnTitle = strings.TrimSpace(columnTitle)
+	title = strings.TrimSpace(title)
+	if boardName == "" || columnTitle == "" || title == "" {
+		return errors.New("quadro, coluna e título são obrigatórios")
+	}
+
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM columns WHERE board_id = ?`, b.ID); err != nil {
-		tx.Rollback()
-		return fmt.Errorf("limpar colunas de %q: %w", b.Name, err)
+	defer tx.Rollback()
+
+	boardID, err := boardIDTx(tx, boardName)
+	if err != nil {
+		return err
 	}
-	if err := insertColumns(tx, b.ID, b.Columns); err != nil {
-		tx.Rollback()
-		return fmt.Errorf("gravar colunas de %q: %w", b.Name, err)
+	colID, err := columnIDTx(tx, boardID, columnTitle)
+	if err != nil {
+		return err
+	}
+	var dupCol string
+	err = tx.QueryRow(`
+		SELECT c.title FROM cards k JOIN columns c ON c.id = k.column_id
+		WHERE c.board_id = ? AND k.title = ?`, boardID, title).Scan(&dupCol)
+	switch {
+	case err == nil:
+		return fmt.Errorf("card %q já existe na coluna %q", title, dupCol)
+	case !errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("procurar card %q: %w", title, err)
+	}
+
+	var pos int
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(position)+1, 0) FROM cards WHERE column_id = ?`, colID).Scan(&pos); err != nil {
+		return fmt.Errorf("posição do card %q: %w", title, err)
+	}
+	if _, err := tx.Exec(`INSERT INTO cards (column_id, position, title, description) VALUES (?, ?, ?, ?)`,
+		colID, pos, title, desc); err != nil {
+		return fmt.Errorf("inserir card %q: %w", title, err)
+	}
+	if _, err := bumpVersion(tx, boardID); err != nil {
+		return fmt.Errorf("versionar quadro %q: %w", boardName, err)
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("gravar quadro %q: %w", b.Name, err)
+		return fmt.Errorf("gravar card %q: %w", title, err)
 	}
 	return nil
+}
+
+// MoveCard leva o card (identificado pelo título) para o fim da coluna alvo.
+// Mover para a coluna em que ele já está é no-op (devolve moved=false).
+func (s *Store) MoveCard(boardName, title, columnTitle string) (moved bool, err error) {
+	boardName = strings.TrimSpace(boardName)
+	title = strings.TrimSpace(title)
+	columnTitle = strings.TrimSpace(columnTitle)
+	if boardName == "" || title == "" || columnTitle == "" {
+		return false, errors.New("quadro, título e coluna são obrigatórios")
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	boardID, err := boardIDTx(tx, boardName)
+	if err != nil {
+		return false, err
+	}
+	targetID, err := columnIDTx(tx, boardID, columnTitle)
+	if err != nil {
+		return false, err
+	}
+	var cardID, srcID int64
+	err = tx.QueryRow(`
+		SELECT k.id, k.column_id FROM cards k JOIN columns c ON c.id = k.column_id
+		WHERE c.board_id = ? AND k.title = ?`, boardID, title).Scan(&cardID, &srcID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("card %q não existe no quadro %q", title, boardName)
+	}
+	if err != nil {
+		return false, fmt.Errorf("procurar card %q: %w", title, err)
+	}
+	if srcID == targetID {
+		return false, nil
+	}
+
+	var pos int
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(position)+1, 0) FROM cards WHERE column_id = ?`, targetID).Scan(&pos); err != nil {
+		return false, fmt.Errorf("posição do card %q: %w", title, err)
+	}
+	if _, err := tx.Exec(`UPDATE cards SET column_id = ?, position = ? WHERE id = ?`, targetID, pos, cardID); err != nil {
+		return false, fmt.Errorf("mover card %q: %w", title, err)
+	}
+	if _, err := bumpVersion(tx, boardID); err != nil {
+		return false, fmt.Errorf("versionar quadro %q: %w", boardName, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("mover card %q: %w", title, err)
+	}
+	return true, nil
+}
+
+func boardIDTx(tx *sql.Tx, name string) (int64, error) {
+	var id int64
+	err := tx.QueryRow(`SELECT id FROM boards WHERE name = ?`, name).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("quadro %q não existe", name)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("procurar quadro %q: %w", name, err)
+	}
+	return id, nil
+}
+
+func columnIDTx(tx *sql.Tx, boardID int64, title string) (int64, error) {
+	var id int64
+	err := tx.QueryRow(`SELECT id FROM columns WHERE board_id = ? AND title = ?`, boardID, title).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		rows, qerr := tx.Query(`SELECT title FROM columns WHERE board_id = ? ORDER BY position`, boardID)
+		if qerr != nil {
+			return 0, fmt.Errorf("procurar coluna %q: %w", title, qerr)
+		}
+		defer rows.Close()
+		var names []string
+		for rows.Next() {
+			var n string
+			if err := rows.Scan(&n); err != nil {
+				return 0, err
+			}
+			names = append(names, n)
+		}
+		return 0, fmt.Errorf("coluna %q não existe (disponíveis: %s)", title, strings.Join(names, ", "))
+	}
+	if err != nil {
+		return 0, fmt.Errorf("procurar coluna %q: %w", title, err)
+	}
+	return id, nil
 }

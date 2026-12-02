@@ -52,6 +52,22 @@ Os dados ficam em `~/.local/share/kanban/kanban.db` (ou em `$XDG_DATA_HOME/kanba
 
 Se existir um `board.json` legado no diretório dos dados e o banco ainda não tiver quadros, ele é importado como o quadro `board` e renomeado para `board.json.migrated`. Bancos anteriores à descrição ganham a coluna `description` automaticamente ao abrir.
 
+## Uso headless (agentes)
+
+Subcomandos sem interface, para agentes registrarem e moverem cards:
+
+    kanban --db db ls [--json] [board]
+    kanban --db db ensure --titles "A Fazer,Fazendo,Revisão,Feito" 2026-12-02
+    kanban --db db add --desc "branch, PR" 2026-12-02 "A Fazer" "opencode · proj: tarefa"
+    kanban --db db move 2026-12-02 "opencode · proj: tarefa" Revisão
+
+`ensure` é idempotente e atômico (dois agentes criando o quadro do dia
+produzem um só); `add` recusa título repetido no quadro; `move` endereça o
+card pelo título e mover para a coluna atual é no-op. Nomes de quadro `ls`,
+`ensure`, `add` e `move` são reservados. Toda escrita incrementa a versão do
+quadro; uma TUI aberta recarrega escritas externas em ~1 s, desde que não haja
+edição local pendente (editor aberto ou alteração não gravada).
+
 ## Teclas
 
 ### No quadro
@@ -81,7 +97,7 @@ Mover um card para a última coluna o marca como concluído (tachado) na hora; m
 | `Esc` | cancelar |
 | `Tab` | alternar entre título e descrição |
 
-O título é obrigatório e a descrição é opcional. No editor de card, espaço no título é texto normal. Renomear uma coluna para um título já usado em outra coluna é recusado, e o editor mostra o erro.
+O título é obrigatório e a descrição é opcional. No editor de card, espaço no título é texto normal. Criar ou renomear um card para um título já usado no quadro é recusado (o título é a chave usada pela CLI); renomear uma coluna para um título já usado em outra coluna também é recusado. O editor mostra o erro.
 
 ### No menu
 
@@ -102,7 +118,7 @@ O título é obrigatório e a descrição é opcional. No editor de card, espaç
 
 Cada alteração é gravada no SQLite na hora, numa transação que reescreve as colunas e os cards do quadro. Se a gravação falhar, o rodapé mostra o erro e o app tenta de novo ao sair.
 
-Com duas instâncias abertas no mesmo quadro, a última gravação vence. Não há backup `.bak`: o WAL garante que o arquivo não corrompe.
+Cada gravação incrementa a versão do quadro: uma TUI aberta recarrega quando outra instância ou a CLI grava, a menos que haja edição local pendente. Com duas TUIs editando ao mesmo tempo, a última gravação vence e a outra recarrega em ~1 s. Não há backup `.bak`: o WAL garante que o arquivo não corrompe.
 
 ## Formato do banco
 
@@ -110,7 +126,7 @@ Três tabelas:
 
 | Tabela | Conteúdo |
 | --- | --- |
-| `boards` | quadros, com nome único |
+| `boards` | quadros, com nome único e versão que cresce a cada gravação |
 | `columns` | colunas de cada quadro (posição e título) |
 | `cards` | cards de cada coluna (posição, título e descrição opcional) |
 

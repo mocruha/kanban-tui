@@ -21,10 +21,13 @@ type Column struct {
 }
 
 // Board é o quadro inteiro. Suporta N colunas (1..MaxColumns), na ordem em
-// que estão gravadas; ID e Name vêm do banco.
+// que estão gravadas; ID, Name e Version vêm do banco. Version cresce a cada
+// gravação (TUI ou CLI) e é o que permite a uma instância aberta recarregar
+// quando outra escreveu.
 type Board struct {
 	ID      int64
 	Name    string
+	Version int64
 	Columns []Column
 }
 

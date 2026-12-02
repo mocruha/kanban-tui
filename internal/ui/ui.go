@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -99,11 +100,31 @@ type Model struct {
 
 	// ramp: cor sequencial (clara→escura) de cada lane, indexada por coluna.
 	ramp []lipgloss.Color
+
+	// reload relê o quadro do banco para o polling; nil desliga (testes e
+	// uso sem persistência).
+	reload func() (*store.Board, error)
 }
 
-// SaveResultMsg devolve ao Model o desfecho de uma gravação.
+// SaveResultMsg devolve ao Model o desfecho de uma gravação. Version é a
+// versão gravada no banco; o Model a adota para não recarregar a própria
+// escrita no polling.
 type SaveResultMsg struct {
-	Err error
+	Err     error
+	Version int64
+}
+
+// reloadInterval é o período do polling por escritas externas (CLI).
+const reloadInterval = time.Second
+
+// pollTickMsg dispara uma consulta ao banco; quem responde é um Cmd (fora do
+// Update), mantendo a regra de nenhuma I/O dentro do Update.
+type pollTickMsg struct{}
+
+// ReloadMsg traz o quadro relido do banco. Board pode ser nil em caso de erro.
+type ReloadMsg struct {
+	Board *store.Board
+	Err   error
 }
 
 func New(board *store.Board) Model {
@@ -127,7 +148,21 @@ func New(board *store.Board) Model {
 	}
 }
 
-func (m Model) Init() tea.Cmd { return nil }
+func (m Model) Init() tea.Cmd { return m.poll() }
+
+// WithReload liga o polling de escritas externas (CLI). A função é chamada
+// dentro de um Cmd, nunca no Update.
+func (m Model) WithReload(fn func() (*store.Board, error)) Model {
+	m.reload = fn
+	return m
+}
+
+func (m Model) poll() tea.Cmd {
+	if m.reload == nil {
+		return nil
+	}
+	return tea.Tick(reloadInterval, func(time.Time) tea.Msg { return pollTickMsg{} })
+}
 
 func (m Model) cards(c int) []store.Card { return m.Board.Columns[c].Cards }
 
@@ -190,6 +225,41 @@ func (m *Model) restore(s snapshot) {
 	m.col = min(max(s.col, 0), len(m.Board.Columns)-1)
 	m.card = s.card
 	m.clampCard()
+}
+
+// applyReload troca o quadro pelo estado relido do banco, preservando o
+// cursor pelo título do card focado. Undo/redo são descartados: os snapshots
+// apontam para um quadro que não existe mais.
+func (m *Model) applyReload(b *store.Board) {
+	if len(b.Columns) == 0 {
+		return
+	}
+	focused := ""
+	if m.col >= 0 && m.col < len(m.Board.Columns) {
+		cards := m.Board.Columns[m.col].Cards
+		if m.card >= 0 && m.card < len(cards) {
+			focused = cards[m.card].Title
+		}
+	}
+	m.Board = b
+	m.undo, m.redo = nil, nil
+	m.dirty = false
+	m.drag = nil
+	m.col = min(max(m.col, 0), len(b.Columns)-1)
+	m.card = 0
+	if focused != "" {
+		for i, c := range b.Columns[m.col].Cards {
+			if c.Title == focused {
+				m.card = i
+				break
+			}
+		}
+	}
+	m.clampCard()
+	if len(m.scroll) != len(b.Columns) {
+		m.scroll = make([]int, len(b.Columns))
+	}
+	m.ramp = columnRamp(len(b.Columns))
 }
 
 // undoStep desfaz a última alteração; devolve false se não havia nada.
@@ -293,7 +363,34 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.SaveErr = msg.Err
 		if msg.Err == nil {
 			m.dirty = false
+			if msg.Version > 0 {
+				m.Board.Version = msg.Version
+			}
 		}
+		return m, nil
+
+	case pollTickMsg:
+		cmds := []tea.Cmd{m.poll()}
+		if m.reload != nil {
+			reload := m.reload
+			cmds = append(cmds, func() tea.Msg {
+				b, err := reload()
+				return ReloadMsg{Board: b, Err: err}
+			})
+		}
+		return m, tea.Batch(cmds...)
+
+	case ReloadMsg:
+		if msg.Err != nil || msg.Board == nil || msg.Board.ID != m.Board.ID {
+			return m, nil // erro transitório: o próximo tick tenta de novo
+		}
+		if m.dirty || (m.mode != modeBrowse && m.mode != modeHelp) {
+			return m, nil // escrita local ou editor aberto: não atropela
+		}
+		if msg.Board.Version == m.Board.Version {
+			return m, nil
+		}
+		m.applyReload(msg.Board)
 		return m, nil
 
 	case tea.WindowSizeMsg:

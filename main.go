@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -47,12 +49,12 @@ func newSaver(st *store.Store, onDone func(ui.SaveResultMsg)) *saver {
 
 func (s *saver) loop() {
 	for req := range s.requests {
-		err := s.st.SaveBoard(req.Board)
+		version, err := s.st.SaveBoardVersion(req.Board)
 		s.mu.Lock()
 		s.lastErr = err
 		s.mu.Unlock()
 		if s.onDone != nil {
-			s.onDone(ui.SaveResultMsg{Err: err})
+			s.onDone(ui.SaveResultMsg{Err: err, Version: version})
 		}
 	}
 }
@@ -87,7 +89,8 @@ func (s *saver) result() error {
 func runBoard(st *store.Store, b *store.Board) error {
 	var p *tea.Program
 	s := newSaver(st, func(r ui.SaveResultMsg) { p.Send(r) })
-	p = tea.NewProgram(ui.New(b), tea.WithAltScreen(), tea.WithMouseCellMotion())
+	reload := func() (*store.Board, error) { return st.LoadBoard(b.ID) }
+	p = tea.NewProgram(ui.New(b).WithReload(reload), tea.WithAltScreen(), tea.WithMouseCellMotion())
 	ui.SetSaveDst(s.save)
 	final, err := p.Run()
 	s.stop() // espera as gravações pendentes antes de decidir o estado final
@@ -107,9 +110,37 @@ func runBoard(st *store.Store, b *store.Board) error {
 	return nil
 }
 
-// run implementa a CLI: `kanban [nome] [--columns n] [--db path]`.
-// Sem nome, abre o menu; com nome, abre o quadro (criando-o se preciso).
+// openStore abre o banco e avisa sobre a importação do board.json legado.
+func openStore(dbPath string) (*store.Store, error) {
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	if st.LegacyImported {
+		fmt.Fprintln(os.Stderr, "board.json legado importado como o quadro \"board\"")
+	}
+	if st.LegacyImportErr != nil {
+		fmt.Fprintln(os.Stderr, "aviso:", st.LegacyImportErr)
+	}
+	return st, nil
+}
+
+// run implementa a CLI: `kanban [nome] [--columns n] [--db path]` e os
+// subcomandos headless que os agentes usam (ls/ensure/add/move).
 func run(dbPath string, args []string, columns int, columnsSet bool) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "ls":
+			return cmdLS(dbPath, args[1:])
+		case "ensure":
+			return cmdEnsure(dbPath, args[1:])
+		case "add":
+			return cmdAdd(dbPath, args[1:])
+		case "move":
+			return cmdMove(dbPath, args[1:])
+		}
+	}
+
 	if len(args) > 1 {
 		return fmt.Errorf("esperava no máximo um nome de quadro: kanban [nome] (kanban -h mostra o uso)")
 	}
@@ -126,17 +157,11 @@ func run(dbPath string, args []string, columns int, columnsSet bool) error {
 		return fmt.Errorf("--columns precisa estar entre 1 e %d", store.MaxColumns)
 	}
 
-	st, err := store.Open(dbPath)
+	st, err := openStore(dbPath)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	if st.LegacyImported {
-		fmt.Fprintln(os.Stderr, "board.json legado importado como o quadro \"board\"")
-	}
-	if st.LegacyImportErr != nil {
-		fmt.Fprintln(os.Stderr, "aviso:", st.LegacyImportErr)
-	}
 
 	var b *store.Board
 	if name != "" {
@@ -170,7 +195,170 @@ func run(dbPath string, args []string, columns int, columnsSet bool) error {
 	return runBoard(st, b)
 }
 
+// parseFlags evita que -h vire erro (o FlagSet já imprimiu a ajuda).
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func cmdLS(dbPath string, args []string) error {
+	fs := flag.NewFlagSet("ls", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "saída em JSON")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() > 1 {
+		return fmt.Errorf("uso: kanban ls [--json] [board]")
+	}
+	st, err := openStore(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	if fs.NArg() == 0 {
+		list, err := st.ListBoards()
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return json.NewEncoder(os.Stdout).Encode(list)
+		}
+		for _, b := range list {
+			fmt.Printf("%d\t%s\tv%d\n", b.ID, b.Name, b.Version)
+		}
+		return nil
+	}
+
+	b, err := st.LoadBoardByName(fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return json.NewEncoder(os.Stdout).Encode(b)
+	}
+	fmt.Printf("%s (v%d)\n", b.Name, b.Version)
+	for _, c := range b.Columns {
+		fmt.Printf("  %s (%d)\n", c.Title, len(c.Cards))
+		for _, card := range c.Cards {
+			fmt.Printf("    - %s\n", card.Title)
+		}
+	}
+	return nil
+}
+
+func cmdEnsure(dbPath string, args []string) error {
+	fs := flag.NewFlagSet("ensure", flag.ContinueOnError)
+	cols := fs.Int("columns", 3, fmt.Sprintf("número de colunas ao criar (1-%d)", store.MaxColumns))
+	titlesFlag := fs.String("titles", "", "títulos das colunas separados por vírgula")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("uso: kanban ensure [--columns n | --titles \"A,B,C\"] <board>")
+	}
+	var titles []string
+	if *titlesFlag != "" {
+		for _, t := range strings.Split(*titlesFlag, ",") {
+			if t = strings.TrimSpace(t); t == "" {
+				return fmt.Errorf("--titles tem título vazio")
+			}
+			titles = append(titles, t)
+		}
+	} else {
+		if *cols < 1 || *cols > store.MaxColumns {
+			return fmt.Errorf("--columns precisa estar entre 1 e %d", store.MaxColumns)
+		}
+		titles = store.DefaultTitles(*cols)
+	}
+	st, err := openStore(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	b, created, err := st.EnsureBoard(fs.Arg(0), titles)
+	if err != nil {
+		return err
+	}
+	if created {
+		fmt.Printf("criado: %s (v%d)\n", b.Name, b.Version)
+	} else {
+		fmt.Printf("existente: %s (v%d)\n", b.Name, b.Version)
+	}
+	return nil
+}
+
+func cmdAdd(dbPath string, args []string) error {
+	fs := flag.NewFlagSet("add", flag.ContinueOnError)
+	desc := fs.String("desc", "", "descrição do card")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 3 {
+		return fmt.Errorf("uso: kanban add [--desc texto] <board> <coluna> <título>")
+	}
+	st, err := openStore(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	if err := st.AddCard(fs.Arg(0), fs.Arg(1), fs.Arg(2), *desc); err != nil {
+		return err
+	}
+	fmt.Printf("ok: %q em %s/%s\n", fs.Arg(2), fs.Arg(0), fs.Arg(1))
+	return nil
+}
+
+func cmdMove(dbPath string, args []string) error {
+	fs := flag.NewFlagSet("move", flag.ContinueOnError)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() != 3 {
+		return fmt.Errorf("uso: kanban move <board> <título> <coluna>")
+	}
+	st, err := openStore(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	moved, err := st.MoveCard(fs.Arg(0), fs.Arg(1), fs.Arg(2))
+	if err != nil {
+		return err
+	}
+	if !moved {
+		fmt.Printf("já está: %q em %s/%s\n", fs.Arg(1), fs.Arg(0), fs.Arg(2))
+		return nil
+	}
+	fmt.Printf("movido: %q -> %s/%s\n", fs.Arg(1), fs.Arg(0), fs.Arg(2))
+	return nil
+}
+
+func usage() {
+	fmt.Fprint(os.Stderr, `uso:
+  kanban [--db path] [--columns n] [board]          abre o quadro (cria se não existir)
+  kanban ls [--json] [board]                        lista quadros ou mostra um
+  kanban ensure [--columns n | --titles "A,B,C"] board  cria o quadro só se não existir
+  kanban add [--desc texto] board coluna título     adiciona um card ao fim da coluna
+  kanban move board título coluna                   move o card para o fim da coluna
+
+Nomes de quadro "ls", "ensure", "add" e "move" são reservados pelos subcomandos.
+
+flags:
+`)
+	flag.PrintDefaults()
+}
+
 func main() {
+	flag.Usage = usage
 	var columns int
 	flag.IntVar(&columns, "columns", 3, fmt.Sprintf("número de colunas ao criar o quadro (1-%d)", store.MaxColumns))
 	db := flag.String("db", defaultPath(), "arquivo SQLite dos quadros")

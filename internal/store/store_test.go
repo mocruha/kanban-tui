@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -456,6 +457,170 @@ func TestOpenLegacyRejectsBlankOrDuplicateTitle(t *testing.T) {
 				t.Error("JSON rejeitado deveria continuar no lugar")
 			}
 		})
+	}
+}
+
+// TestEnsureBoardIdempotent cobre o "board do dia": cria uma vez, e a
+// segunda chamada (outro agente) devolve o existente sem tocar nas colunas
+// nem nos cards.
+func TestEnsureBoardIdempotent(t *testing.T) {
+	s := openTemp(t)
+	titles := []string{"A Fazer", "Fazendo", "Revisão", "Feito"}
+	b, created, err := s.EnsureBoard("2026-12-02", titles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !created {
+		t.Fatal("primeira chamada deveria criar o quadro")
+	}
+	if len(b.Columns) != 4 || b.Columns[2].Title != "Revisão" {
+		t.Fatalf("colunas inesperadas: %#v", b.Columns)
+	}
+	if err := s.AddCard("2026-12-02", "Fazendo", "opencode · proj: tarefa", "branch x"); err != nil {
+		t.Fatal(err)
+	}
+
+	b2, created2, err := s.EnsureBoard("2026-12-02", []string{"Outra"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created2 {
+		t.Fatal("segunda chamada não deveria criar")
+	}
+	if len(b2.Columns) != 4 || b2.Columns[2].Title != "Revisão" {
+		t.Fatalf("ensure existente não pode alterar colunas: %#v", b2.Columns)
+	}
+	if len(b2.Columns[1].Cards) != 1 || b2.Columns[1].Cards[0].Title != "opencode · proj: tarefa" {
+		t.Fatalf("ensure existente não pode perder cards: %#v", b2.Columns[1].Cards)
+	}
+}
+
+// TestEnsureBoardConcurrent garante que dois processos (duas Stores) criando
+// o mesmo quadro do dia produzem um quadro só.
+func TestEnsureBoardConcurrent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kanban.db")
+	s1, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s1.Close()
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+
+	var wg sync.WaitGroup
+	created := make(chan bool, 2)
+	errs := make(chan error, 2)
+	for _, s := range []*Store{s1, s2} {
+		wg.Add(1)
+		go func(s *Store) {
+			defer wg.Done()
+			_, ok, err := s.EnsureBoard("2026-12-02", DefaultTitles(4))
+			created <- ok
+			errs <- err
+		}(s)
+	}
+	wg.Wait()
+	close(created)
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := 0
+	for ok := range created {
+		if ok {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("queria exatamente uma criação, obtive %d", n)
+	}
+	if list, _ := s1.ListBoards(); len(list) != 1 {
+		t.Fatalf("queria 1 quadro, obtive %#v", list)
+	}
+}
+
+func TestAddCardRejectsDuplicateTitle(t *testing.T) {
+	s := openTemp(t)
+	if _, _, err := s.EnsureBoard("dia", DefaultTitles(3)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddCard("dia", "A Fazer", "mesmo título", ""); err != nil {
+		t.Fatal(err)
+	}
+	err := s.AddCard("dia", "Feito", "mesmo título", "")
+	if err == nil || !strings.Contains(err.Error(), "já existe") {
+		t.Fatalf("duplicata deveria ser recusada, obtive %v", err)
+	}
+}
+
+func TestMoveCardAndVersion(t *testing.T) {
+	s := openTemp(t)
+	b, _, err := s.EnsureBoard("dia", []string{"A Fazer", "Fazendo", "Revisão", "Feito"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddCard("dia", "A Fazer", "opencode · proj: tarefa", "desc"); err != nil {
+		t.Fatal(err)
+	}
+	afterAdd, err := s.LoadBoardByName("dia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterAdd.Version != b.Version+1 {
+		t.Fatalf("add deveria versionar: %d -> %d", b.Version, afterAdd.Version)
+	}
+
+	moved, err := s.MoveCard("dia", "opencode · proj: tarefa", "Revisão")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !moved {
+		t.Fatal("mover para outra coluna deveria devolver moved=true")
+	}
+	got, err := s.LoadBoardByName("dia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Version != afterAdd.Version+1 {
+		t.Fatalf("move deveria versionar: %d -> %d", afterAdd.Version, got.Version)
+	}
+	if len(got.Columns[0].Cards) != 0 || len(got.Columns[2].Cards) != 1 {
+		t.Fatalf("card deveria estar em Revisão: %#v", got.Columns)
+	}
+
+	moved, err = s.MoveCard("dia", "opencode · proj: tarefa", "Revisão")
+	if err != nil || moved {
+		t.Fatalf("mover para a mesma coluna é no-op: moved=%v err=%v", moved, err)
+	}
+	if v, _ := s.BoardVersion(got.ID); v != got.Version {
+		t.Fatalf("no-op não pode versionar: %d != %d", v, got.Version)
+	}
+}
+
+func TestSaveBoardVersionBumps(t *testing.T) {
+	s := openTemp(t)
+	b, err := s.CreateBoard("v", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.SaveBoardVersion(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != b.Version+1 {
+		t.Fatalf("queria versão %d, obtive %d", b.Version+1, v)
+	}
+	got, err := s.LoadBoard(b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Version != v {
+		t.Fatalf("banco deveria ter versão %d, tem %d", v, got.Version)
 	}
 }
 
