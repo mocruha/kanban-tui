@@ -21,4 +21,5 @@ TUI kanban pessoal em Go (Bubble Tea + Lip Gloss), SQLite como storage.
 - Apagar/migrar `~/.local/share/kanban/` (dados reais do dono).
 
 ## Git
-- Branch `<agente>/<tipo>/<resumo>` a partir do HEAD de trabalho; PR para main, sem merge.
+- Branch `<agente>/<tipo>/<resumo>` a partir do HEAD de trabalho; PR via `gh` para main, sem merge.
+- O prefixo `<agente>` é `opencode` (o `omp` foi aposentado — não usar).
