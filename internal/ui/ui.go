@@ -301,6 +301,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// -4: cabeçalho, duas linhas em branco e rodapé do View. Abaixo de
 		// 3 linhas de quadro o View degrada para um aviso (sem lanes).
 		m.visibleRows = max(msg.Height-4, 1)
+		m.syncScroll()
 		return m, nil
 
 	case tea.MouseMsg:
@@ -308,22 +309,64 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.drag = nil
 			return m, nil // editor, ajuda e confirmação não usam mouse
 		}
-		return m.updateMouse(msg)
+		next, cmd := m.updateMouse(msg)
+		if mm, ok := next.(Model); ok {
+			mm.syncScroll()
+			return mm, cmd
+		}
+		return next, cmd
 
 	case tea.KeyMsg:
-		if m.mode == modeConfirmDelete {
-			return m.updateConfirmDelete(msg)
+		next, cmd := m.handleKey(msg)
+		if mm, ok := next.(Model); ok {
+			mm.syncScroll()
+			return mm, cmd
 		}
-		if m.mode == modeHelp {
-			m.mode = modeBrowse // qualquer tecla fecha a ajuda
-			return m, nil
-		}
-		if m.mode != modeBrowse {
-			return m.updateEditor(msg)
-		}
-		return m.updateBrowse(msg)
+		return next, cmd
 	}
 	return m, nil
+}
+
+// handleKey despacha a tecla para o modo atual.
+func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.mode == modeConfirmDelete {
+		return m.updateConfirmDelete(msg)
+	}
+	if m.mode == modeHelp {
+		m.mode = modeBrowse // qualquer tecla fecha a ajuda
+		return m, nil
+	}
+	if m.mode != modeBrowse {
+		return m.updateEditor(msg)
+	}
+	return m.updateBrowse(msg)
+}
+
+// syncScroll grava no scroll da coluna focada o topo que o render desenhou.
+// Sem isso, o próximo movimento recomputaria a janela a partir de um valor
+// antigo e a lista pularia em vez de o seletor andar dentro dela.
+func (m *Model) syncScroll() {
+	if m.mode != modeBrowse && m.mode != modeConfirmDelete {
+		return // editor/ajuda desenham a coluna sem foco
+	}
+	i := m.col
+	if i < 0 || i >= len(m.Board.Columns) {
+		return
+	}
+	n := len(m.cards(i))
+	if n == 0 {
+		m.scroll[i] = 0
+		return
+	}
+	area := m.laneArea()
+	if area <= 0 {
+		return
+	}
+	laneW, _, _ := m.laneLayout()
+	focused := min(max(m.card, 0), n-1)
+	heights := m.cardHeights(i, laneW, area, focused)
+	top, _, _ := cardWindow(heights, area, focused, m.scroll[i])
+	m.scroll[i] = top
 }
 
 // laneHeight é a altura total (com bordas) de cada coluna.
@@ -395,30 +438,23 @@ type cardSlot struct {
 	idx, top, height int
 }
 
-// laneCards monta a área de cards da coluna i. Devolve os slots (para o
-// hit-test do mouse), as linhas já estilizadas — sem preencher o resto da
-// área — e se sobrou card fora da janela. top respeita o scroll, mas a
-// coluna focada sempre mantém o card focado à vista.
-func (m Model) laneCards(i, laneW, area int) ([]cardSlot, []string, bool) {
-	cards := m.cards(i)
-	if area <= 0 || len(cards) == 0 {
-		return nil, nil, false
-	}
-	boxed := area >= 3
-	w := cardTextWidth(laneW, boxed)
-	active := i == m.col && (m.mode == modeBrowse || m.mode == modeConfirmDelete)
-	done := m.doneCol(i)
-	focused := -1
-	if active && len(cards) > 0 {
-		focused = min(max(m.card, 0), len(cards)-1)
-	}
-
-	// Quantas linhas de conteúdo o card focado pode ocupar.
-	maxContent := 1
+// cardMetrics devolve a largura útil do texto e quantas linhas de conteúdo o
+// card focado pode ocupar para a área disponível.
+func cardMetrics(laneW, area int) (w, maxContent int, boxed bool) {
+	boxed = area >= 3
+	w = cardTextWidth(laneW, boxed)
+	maxContent = 1
 	if boxed {
 		maxContent = min(max(area-2, 1), 5)
 	}
+	return w, maxContent, boxed
+}
 
+// cardHeights devolve a altura renderizada de cada card da coluna i.
+// focused < 0 desenha todos na forma não focada.
+func (m Model) cardHeights(i, laneW, area, focused int) []int {
+	cards := m.cards(i)
+	w, maxContent, boxed := cardMetrics(laneW, area)
 	heights := make([]int, len(cards))
 	for j := range cards {
 		if !boxed {
@@ -428,13 +464,22 @@ func (m Model) laneCards(i, laneW, area int) ([]cardSlot, []string, bool) {
 		title, desc := cardText(cards[j], w, maxContent, j == focused)
 		heights[j] = 2 + len(title) + len(desc) // bordas da caixa
 	}
+	return heights
+}
 
-	top := min(max(m.scroll[i], 0), len(cards)-1)
+// cardWindow aplica o scroll e devolve o intervalo [top, end) visível e as
+// linhas usadas. O card focado fica sempre à vista; a janela é preenchida
+// para trás quando sobra espaço, para não deixar cards escondidos nem a
+// coluna pela metade.
+func cardWindow(heights []int, area, focused, scroll int) (top, end, used int) {
+	if len(heights) == 0 || area <= 0 {
+		return 0, 0, 0
+	}
+	top = min(max(scroll, 0), len(heights)-1)
 	if focused >= 0 {
 		if top > focused {
 			top = focused
 		}
-		used := 0
 		for top < focused {
 			used = 0
 			for k := top; k <= focused; k++ {
@@ -447,11 +492,36 @@ func (m Model) laneCards(i, laneW, area int) ([]cardSlot, []string, bool) {
 		}
 	}
 
-	end, used := top, 0
-	for end < len(cards) && used+heights[end] <= area {
+	end, used = top, 0
+	for end < len(heights) && used+heights[end] <= area {
 		used += heights[end]
 		end++
 	}
+	for top > 0 && end == len(heights) && used+heights[top-1] <= area {
+		top--
+		used += heights[top]
+	}
+	return top, end, used
+}
+
+// laneCards monta a área de cards da coluna i. Devolve os slots (para o
+// hit-test do mouse), as linhas já estilizadas — sem preencher o resto da
+// área — e se sobrou card fora da janela.
+func (m Model) laneCards(i, laneW, area int) ([]cardSlot, []string, bool) {
+	cards := m.cards(i)
+	if area <= 0 || len(cards) == 0 {
+		return nil, nil, false
+	}
+	w, maxContent, boxed := cardMetrics(laneW, area)
+	active := i == m.col && (m.mode == modeBrowse || m.mode == modeConfirmDelete)
+	done := m.doneCol(i)
+	focused := -1
+	if active && len(cards) > 0 {
+		focused = min(max(m.card, 0), len(cards)-1)
+	}
+
+	heights := m.cardHeights(i, laneW, area, focused)
+	top, end, used := cardWindow(heights, area, focused, m.scroll[i])
 
 	slots := make([]cardSlot, 0, end-top)
 	lines := make([]string, 0, used)
@@ -646,7 +716,13 @@ func (m Model) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.card = min(max(m.card+delta, 0), len(m.cards(col))-1)
 			return m, nil
 		}
-		m.scroll[col] = min(max(m.scroll[col]+delta, 0), max(len(m.Board.Columns[col].Cards)-1, 0))
+		// Parte do topo efetivamente desenhado (a janela pode ter sido
+		// preenchida para trás) para a roda não emperrar no fim da lista.
+		laneW, _, _ := m.laneLayout()
+		area := m.laneArea()
+		heights := m.cardHeights(col, laneW, area, -1)
+		top, _, _ := cardWindow(heights, area, -1, m.scroll[col])
+		m.scroll[col] = min(max(top+delta, 0), max(len(m.Board.Columns[col].Cards)-1, 0))
 		return m, nil
 	}
 
@@ -803,7 +879,6 @@ func (m Model) updateBrowse(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.pushUndo()
 		m.moveFocusedToColumn(target)
-		m.scroll[target] = max(len(m.Board.Columns[target].Cards)-1, 0) // fim da lista: card novo à vista
 		return m.changed()
 	}
 	return m, nil
