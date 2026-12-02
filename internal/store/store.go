@@ -7,10 +7,11 @@ import "fmt"
 // MaxColumns é o limite de colunas por quadro.
 const MaxColumns = 6
 
-// Card é uma tarefa: título e flag de concluída (renderizada tachada).
+// Card é uma tarefa: título obrigatório e descrição opcional. Não existe flag
+// de concluída: o card está concluído quando ocupa a última coluna do quadro.
 type Card struct {
-	Title string
-	Done  bool
+	Title       string
+	Description string
 }
 
 // Column é uma coluna do quadro. Cards é fatia não-nil sempre.

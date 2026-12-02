@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -65,14 +66,18 @@ func TestCreateAndLoadBoard(t *testing.T) {
 	}
 }
 
-func TestBoardRoundTripKeepsOrderAndDone(t *testing.T) {
+func TestBoardRoundTripKeepsOrderAndDescription(t *testing.T) {
 	s, path := openTempP(t)
 	b, err := s.CreateBoard("rt", 3)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.Columns[0].Cards = []Card{{Title: "um"}, {Title: "dois", Done: true}, {Title: "café ☕"}}
-	b.Columns[2].Cards = []Card{{Title: "feito?", Done: true}}
+	b.Columns[0].Cards = []Card{
+		{Title: "um"},
+		{Title: "dois", Description: "detalhes do dois"},
+		{Title: "café ☕"},
+	}
+	b.Columns[2].Cards = []Card{{Title: "feito?", Description: "concluída"}}
 	if err := s.SaveBoard(b); err != nil {
 		t.Fatal(err)
 	}
@@ -81,12 +86,12 @@ func TestBoardRoundTripKeepsOrderAndDone(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(got.Columns[0].Cards) != 3 ||
-		got.Columns[0].Cards[1].Title != "dois" || !got.Columns[0].Cards[1].Done ||
-		got.Columns[0].Cards[2].Title != "café ☕" || got.Columns[0].Cards[0].Done {
+		got.Columns[0].Cards[1].Title != "dois" || got.Columns[0].Cards[1].Description != "detalhes do dois" ||
+		got.Columns[0].Cards[2].Title != "café ☕" || got.Columns[0].Cards[0].Description != "" {
 		t.Errorf("round-trip divergiu: %#v", got.Columns[0].Cards)
 	}
-	if len(got.Columns[2].Cards) != 1 || !got.Columns[2].Cards[0].Done {
-		t.Errorf("done não persistiu na 3ª coluna: %#v", got.Columns[2].Cards)
+	if len(got.Columns[2].Cards) != 1 || got.Columns[2].Cards[0].Description != "concluída" {
+		t.Errorf("description não persistiu na 3ª coluna: %#v", got.Columns[2].Cards)
 	}
 	if got.Name != "rt" {
 		t.Errorf("nome: queria rt, obtive %q", got.Name)
@@ -101,8 +106,61 @@ func TestBoardRoundTripKeepsOrderAndDone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(again.Columns[0].Cards) != 3 || !again.Columns[0].Cards[1].Done {
+	if len(again.Columns[0].Cards) != 3 || again.Columns[0].Cards[1].Description != "detalhes do dois" {
 		t.Errorf("re-Open divergiu: %#v", again.Columns[0].Cards)
+	}
+}
+
+func TestOpenMigratesDescriptionColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "antigo.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := `
+CREATE TABLE boards (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE columns (id INTEGER PRIMARY KEY,
+  board_id INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL, title TEXT NOT NULL,
+  UNIQUE(board_id, position), UNIQUE(board_id, title));
+CREATE TABLE cards (id INTEGER PRIMARY KEY,
+  column_id INTEGER NOT NULL REFERENCES columns(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL, title TEXT NOT NULL,
+  done INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(column_id, position));
+INSERT INTO boards (name) VALUES ('velho');
+INSERT INTO columns (board_id, position, title) VALUES (1, 0, 'A Fazer');
+INSERT INTO cards (column_id, position, title, done) VALUES (1, 0, 'antiga', 1);
+`
+	if _, err := db.Exec(old); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	b, err := s.LoadBoard(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Columns[0].Cards) != 1 || b.Columns[0].Cards[0].Title != "antiga" || b.Columns[0].Cards[0].Description != "" {
+		t.Fatalf("card antigo deveria migrar com descrição vazia: %#v", b.Columns[0].Cards)
+	}
+	b.Columns[0].Cards[0].Description = "agora tem descrição"
+	if err := s.SaveBoard(b); err != nil {
+		t.Fatal(err)
+	}
+	again, err := s.LoadBoard(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := again.Columns[0].Cards[0].Description; got != "agora tem descrição" {
+		t.Errorf("descrição não gravou no banco migrado: %q", got)
 	}
 }
 
@@ -226,7 +284,7 @@ func TestOpenImportsLegacyJSON(t *testing.T) {
 	}
 	if len(b.Columns) != 3 ||
 		len(b.Columns[0].Cards) != 1 || b.Columns[0].Cards[0].Title != "planejar" ||
-		len(b.Columns[1].Cards) != 2 || b.Columns[1].Cards[1].Title != "café" || b.Columns[1].Cards[1].Done ||
+		len(b.Columns[1].Cards) != 2 || b.Columns[1].Cards[1].Title != "café" || b.Columns[1].Cards[1].Description != "" ||
 		len(b.Columns[2].Cards) != 0 {
 		t.Errorf("cards importados errados: %#v", b.Columns)
 	}
@@ -414,7 +472,7 @@ func TestRoundTripColumnsAndCards(t *testing.T) {
 		{Title: "Backlog", Cards: []Card{{Title: "ideia"}, {Title: "outra ideia"}}},
 		{Title: "A Fazer", Cards: []Card{}},
 		{Title: "Fazendo", Cards: []Card{{Title: "tarefa em andamento"}}},
-		{Title: "Feito", Cards: []Card{{Title: "concluída", Done: true}}},
+		{Title: "Feito", Cards: []Card{{Title: "concluída", Description: "entregue"}}},
 	}
 	if err := s.SaveBoard(b); err != nil {
 		t.Fatal(err)
