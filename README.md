@@ -1,73 +1,121 @@
 # kanban
 
-Quadro Kanban pessoal no terminal (Go + Bubble Tea + Lip Gloss). Vários
-quadros num banco SQLite. Cada quadro tem 1–6 colunas lado a lado, na ordem do
-fluxo; cada card é uma caixa com título e descrição opcional. As colunas seguem
-um gradiente sequencial (mesma matiz, do claro à esquerda ao escuro à direita);
-a coluna focada tem borda grossa. O card focado expande título e descrição; os
-demais mostram só o título numa linha. Cards na última coluna aparecem tachados
-automaticamente. Quando a janela fica estreita, as colunas rolam na horizontal
-mantendo a coluna focada à vista; quando fica baixa, a lista de cada coluna
-rola sozinha para não vazar da tela. O mouse funciona: arraste cards entre
-colunas, clique para focar, roda para rolar (ou mover o cursor na coluna focada).
+Quadro Kanban pessoal no terminal — Go, Bubble Tea e Lip Gloss, com SQLite como storage.
 
-## Smoke dev-task
-Pipeline assíncrono validado em 2026-11-30.
+Um único banco guarda vários quadros. Cada quadro tem de 1 a 6 colunas lado a lado, e cada card é uma caixa com título e descrição opcional. O card na última coluna é considerado concluído e aparece tachado automaticamente.
+
+## Recursos
+
+- **Colunas em gradiente** — mesma matiz, do claro à esquerda ao escuro à direita; a coluna focada ganha borda grossa.
+- **Foco expansivo** — só o card focado mostra título e descrição; os demais ocupam uma linha.
+- **Adapta à janela** — em terminal estreito as colunas rolam na horizontal mantendo o foco à vista; em terminal baixo cada coluna rola sozinha.
+- **Mouse** — arraste cards entre colunas, clique para focar, use a roda para rolar.
+- **Desfazer/refazer** — `u`/`Ctrl+Y` cobrem cards, ordem, descrição e nomes de coluna.
+- **Salvamento imediato** — cada alteração vai para o SQLite na hora.
 
 ## Instalação
-    make install      # compila e instala em ~/local/bin/kanban
-    make test         # testes (com -race)
-    make vet          # análise estática
 
-Ou, direto: `go build -o kanban .`
+```sh
+make install    # compila e instala em ~/local/bin/kanban
+```
+
+Sem `make`:
+
+```sh
+go build -o kanban .
+```
+
+Comandos de desenvolvimento:
+
+| Comando | O que faz |
+| --- | --- |
+| `make build` | compila o binário `kanban` |
+| `make test` | roda os testes com `-race` |
+| `make vet` | roda a análise estática |
+| `make fmt` | formata o código com `gofmt` |
+| `make uninstall` | remove o binário instalado |
 
 ## Uso
-    kanban                    # menu: lista os quadros, n cria um novo
-    kanban teste              # abre "teste"; se não existir, cria (3 colunas)
-    kanban --columns 4 teste  # cria "teste" com 4 colunas (1–6)
-    kanban --db outro.db      # banco em outro caminho
 
-`kanban nome` com quadro existente é idempotente: abre, e `--columns` é
-ignorado. Os dados vivem em `~/.local/share/kanban/kanban.db` (WAL). Se na
-primeira abertura existir um `board.json` legado no mesmo diretório e o banco
-ainda não tiver quadros, ele é importado como o quadro `board` e renomeado
-para `board.json.migrated`.
+```sh
+kanban                    # menu: lista os quadros; n cria um novo
+kanban teste              # abre "teste"; se não existir, cria com 3 colunas
+kanban --columns 4 teste  # cria "teste" com 4 colunas (1–6)
+kanban --db outro.db      # usa outro arquivo SQLite
+```
+
+Abrir um quadro existente é idempotente: `kanban teste` apenas abre, e `--columns` é ignorado. `--columns` sem nome de quadro é recusado.
+
+Os dados ficam em `~/.local/share/kanban/kanban.db` (ou em `$XDG_DATA_HOME/kanban/kanban.db`), no modo WAL.
+
+### Migração do formato antigo
+
+Se existir um `board.json` legado no diretório dos dados e o banco ainda não tiver quadros, ele é importado como o quadro `board` e renomeado para `board.json.migrated`. Bancos anteriores à descrição ganham a coluna `description` automaticamente ao abrir.
 
 ## Teclas
-    ← →        trocar coluna        1 … 6   mover o card p/ coluna
-    ↑ ↓        mover cursor         J / K   mover o card dentro da coluna
-    Enter      editar card          n       novo card (fim da coluna)
-    Tab        alternar título/descrição (no editor)
-    r          renomear a coluna    d d     apagar (2× confirma)
-    u          desfazer             Ctrl+Y  refazer
-    ?          ajuda completa        q/Esc   sair
 
-Mover um card para a última coluna o torna concluído (tachado) na hora; mover
-de volta o devolve ao normal. Não existe comando manual de concluir.
+### No quadro
 
-Mouse: clicar foca o card/coluna; arrastar um card para outra coluna (ou
-reordenar na mesma) move ao soltar — soltar fora do quadro cancela; a roda
-rola a lista da coluna sob o cursor (na coluna focada, move o cursor). No menu:
-↑↓ seleciona, Enter abre, `n` cria (nome + número de colunas), `q` sai.
+| Tecla | Ação |
+| --- | --- |
+| `←` `→` | trocar de coluna |
+| `↑` `↓` | mover o cursor entre cards |
+| `Enter` | editar o card focado |
+| `n` | novo card no fim da coluna |
+| `d` `d` | apagar o card (confirmação em duas teclas) |
+| `J` `K` | mover o card dentro da coluna |
+| `1` … `6` | mover o card para a coluna indicada |
+| `r` | renomear a coluna |
+| `u` / `Ctrl+Z` | desfazer |
+| `Ctrl+Y` | refazer |
+| `?` | ajuda rápida no rodapé (qualquer tecla fecha) |
+| `q` / `Esc` | sair |
 
-Durante a digitação: Enter confirma, Esc cancela, Tab alterna entre título e
-descrição, espaço no título é normal. O título é obrigatório; a descrição é
-opcional. Renomear para um título que já existe em outra coluna é recusado (o
-editor mostra o erro). Ctrl+Z também desfaz; desfazer/refazer cobrem cards,
-ordem, descrição e nomes de coluna. A lista rola sozinha para manter o card
-focado à vista, e as colunas rolam na horizontal para manter a coluna focada
-visível em janelas estreitas.
+Mover um card para a última coluna o marca como concluído (tachado) na hora; mover de volta o devolve ao normal. Não existe comando manual de concluir.
+
+### No editor
+
+| Tecla | Ação |
+| --- | --- |
+| `Enter` | confirmar |
+| `Esc` | cancelar |
+| `Tab` | alternar entre título e descrição |
+
+O título é obrigatório e a descrição é opcional. No editor de card, espaço no título é texto normal. Renomear uma coluna para um título já usado em outra coluna é recusado, e o editor mostra o erro.
+
+### No menu
+
+| Tecla | Ação |
+| --- | --- |
+| `↑` `↓` | selecionar quadro |
+| `Enter` | abrir o quadro selecionado |
+| `n` | criar quadro (nome + número de colunas) |
+| `q` / `Esc` | sair |
+
+## Mouse
+
+- Clicar foca o card ou a coluna.
+- Arrastar um card para outra coluna (ou reordenar na mesma) move ao soltar; soltar fora do quadro cancela.
+- A roda rola a lista da coluna sob o cursor; na coluna focada, move o cursor.
 
 ## Salvamento
-Cada alteração é gravada no SQLite na hora (transação; reescrita das colunas
-e cards do quadro). Se a gravação falhar, o rodapé mostra o erro e o app
-tenta de novo ao sair. Duas instâncias abertas sobre o mesmo quadro: a última
-gravação vence (sem backup .bak — o WAL só garante que o arquivo nunca corrompe).
 
-## Formato
-Banco SQLite com tabelas `boards` (nome único), `columns` (posição e título
-por quadro) e `cards` (posição, título e descrição opcional por coluna). A
-ordem de tudo é a das posições. Não existe flag `done`: o card está concluído
-quando está na última coluna. Não é mais JSON editável à mão; para inspecionar:
-`sqlite3 ~/.local/share/kanban/kanban.db 'SELECT * FROM cards'`. Bancos
-antigos ganham a coluna `description` automaticamente ao abrir.
+Cada alteração é gravada no SQLite na hora, numa transação que reescreve as colunas e os cards do quadro. Se a gravação falhar, o rodapé mostra o erro e o app tenta de novo ao sair.
+
+Com duas instâncias abertas no mesmo quadro, a última gravação vence. Não há backup `.bak`: o WAL garante que o arquivo não corrompe.
+
+## Formato do banco
+
+Três tabelas:
+
+| Tabela | Conteúdo |
+| --- | --- |
+| `boards` | quadros, com nome único |
+| `columns` | colunas de cada quadro (posição e título) |
+| `cards` | cards de cada coluna (posição, título e descrição opcional) |
+
+A ordem é sempre a das posições. Não existe flag `done`: o card está concluído quando está na última coluna. O banco não é mais JSON editável à mão; para inspecionar:
+
+```sh
+sqlite3 ~/.local/share/kanban/kanban.db 'SELECT * FROM cards'
+```
