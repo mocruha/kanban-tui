@@ -346,6 +346,22 @@ func (m *Model) shiftCard(delta int) bool {
 	return true
 }
 
+// titleTaken diz se outro card do quadro já usa o título. skipCol/skipIdx
+// ignoram o próprio card em edição (renomear sem mudar o título).
+func (m Model) titleTaken(title string, skipCol, skipIdx int) bool {
+	for ci, c := range m.Board.Columns {
+		for ki, card := range c.Cards {
+			if ci == skipCol && ki == skipIdx {
+				continue
+			}
+			if card.Title == title {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // deleteCard remove o card focado.
 func (m *Model) deleteCard() bool {
 	c := &m.Board.Columns[m.col]
@@ -1062,6 +1078,10 @@ func (m Model) updateEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case title == "":
 			return closeEditor(), nil
 		case m.mode == modeNew:
+			if m.titleTaken(title, -1, -1) {
+				m.editErr = "título já existe no quadro"
+				return m, nil
+			}
 			m.pushUndo()
 			c.Cards = append(c.Cards, store.Card{Title: title, Description: desc})
 			m.card = len(c.Cards) - 1
@@ -1072,6 +1092,10 @@ func (m Model) updateEditor(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			card := &c.Cards[m.editingIdx]
 			if card.Title == title && card.Description == desc {
 				return closeEditor(), nil // nada mudou: sem undo nem save
+			}
+			if m.titleTaken(title, m.col, m.editingIdx) {
+				m.editErr = "título já existe no quadro"
+				return m, nil
 			}
 			m.pushUndo()
 			card.Title = title

@@ -602,6 +602,22 @@ func TestMoveCardAndVersion(t *testing.T) {
 	}
 }
 
+func TestMoveCardRejectsAmbiguousTitle(t *testing.T) {
+	s := openTemp(t)
+	b, err := s.CreateBoard("amb", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Columns[0].Cards = []Card{{Title: "dup"}, {Title: "dup"}}
+	if err := s.SaveBoard(b); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.MoveCard("amb", "dup", "Fazendo")
+	if err == nil || !strings.Contains(err.Error(), "ambíguo") {
+		t.Fatalf("título duplicado deveria ser ambíguo, obtive %v", err)
+	}
+}
+
 func TestSaveBoardVersionBumps(t *testing.T) {
 	s := openTemp(t)
 	b, err := s.CreateBoard("v", 3)

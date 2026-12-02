@@ -1065,6 +1065,49 @@ func TestTruncateANSIAware(t *testing.T) {
 	}
 }
 
+func TestNewCardRejectsDuplicateTitle(t *testing.T) {
+	b := &store.Board{Columns: []store.Column{
+		{Title: "A Fazer", Cards: []store.Card{{Title: "a"}}},
+		{Title: "Feito", Cards: []store.Card{}},
+	}}
+	m := New(b)
+	m.mode = modeNew
+	m.editingIdx = -1
+	m.openEditor("", "")
+	m.ti.SetValue("a")
+
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	got := next.(Model)
+	if got.mode != modeNew || got.editErr == "" {
+		t.Fatalf("criar título duplicado deveria manter o editor com erro: mode=%v err=%q", got.mode, got.editErr)
+	}
+	if len(got.Board.Columns[0].Cards) != 1 {
+		t.Fatalf("nada deveria ser criado: %#v", got.Board.Columns[0].Cards)
+	}
+}
+
+func TestEditCardRejectsDuplicateTitle(t *testing.T) {
+	b := &store.Board{Columns: []store.Column{
+		{Title: "A Fazer", Cards: []store.Card{{Title: "a"}, {Title: "b"}}},
+		{Title: "Feito", Cards: []store.Card{}},
+	}}
+	m := New(b)
+	m.col, m.card = 0, 1
+	m.mode = modeEdit
+	m.editingIdx = 1
+	m.openEditor("b", "")
+	m.ti.SetValue("a")
+
+	next, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	got := next.(Model)
+	if got.mode != modeEdit || got.editErr == "" {
+		t.Fatalf("renomear para título existente deveria manter o editor com erro: mode=%v err=%q", got.mode, got.editErr)
+	}
+	if got.Board.Columns[0].Cards[1].Title != "b" {
+		t.Fatalf("card não deveria ser renomeado: %#v", got.Board.Columns[0].Cards)
+	}
+}
+
 func TestViewDoneCardKeepsWidth(t *testing.T) {
 	// Uma única coluna (a última) é concluída: o texto tachado continua
 	// ocupando exatamente a largura da coluna.

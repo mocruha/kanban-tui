@@ -624,14 +624,24 @@ func (s *Store) MoveCard(boardName, title, columnTitle string) (moved bool, err 
 	if err != nil {
 		return false, err
 	}
-	var cardID, srcID int64
-	err = tx.QueryRow(`
-		SELECT k.id, k.column_id FROM cards k JOIN columns c ON c.id = k.column_id
-		WHERE c.board_id = ? AND k.title = ?`, boardID, title).Scan(&cardID, &srcID)
-	if errors.Is(err, sql.ErrNoRows) {
+	// O título é a chave da CLI: mais de um card com o mesmo título é
+	// ambíguo (a TUI antiga permitia duplicata) e não pode ser movido.
+	var n int
+	if err := tx.QueryRow(`
+		SELECT count(*) FROM cards k JOIN columns c ON c.id = k.column_id
+		WHERE c.board_id = ? AND k.title = ?`, boardID, title).Scan(&n); err != nil {
+		return false, fmt.Errorf("procurar card %q: %w", title, err)
+	}
+	if n == 0 {
 		return false, fmt.Errorf("card %q não existe no quadro %q", title, boardName)
 	}
-	if err != nil {
+	if n > 1 {
+		return false, fmt.Errorf("título %q é ambíguo (%d cards); renomeie na TUI", title, n)
+	}
+	var cardID, srcID int64
+	if err := tx.QueryRow(`
+		SELECT k.id, k.column_id FROM cards k JOIN columns c ON c.id = k.column_id
+		WHERE c.board_id = ? AND k.title = ?`, boardID, title).Scan(&cardID, &srcID); err != nil {
 		return false, fmt.Errorf("procurar card %q: %w", title, err)
 	}
 	if srcID == targetID {
