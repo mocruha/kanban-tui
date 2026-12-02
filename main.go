@@ -195,22 +195,25 @@ func run(dbPath string, args []string, columns int, columnsSet bool) error {
 	return runBoard(st, b)
 }
 
-// parseFlags evita que -h vire erro (o FlagSet já imprimiu a ajuda).
-func parseFlags(fs *flag.FlagSet, args []string) error {
+// parseFlags devolve stop=true quando -h já imprimiu a ajuda (o comando não
+// deve continuar), e erro para flag inválida.
+func parseFlags(fs *flag.FlagSet, args []string) (stop bool, err error) {
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return nil
+			return true, nil
 		}
-		return err
+		return false, err
 	}
-	return nil
+	return false, nil
 }
 
 func cmdLS(dbPath string, args []string) error {
 	fs := flag.NewFlagSet("ls", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "saída em JSON")
-	if err := parseFlags(fs, args); err != nil {
+	if stop, err := parseFlags(fs, args); err != nil {
 		return err
+	} else if stop {
+		return nil
 	}
 	if fs.NArg() > 1 {
 		return fmt.Errorf("uso: kanban ls [--json] [board]")
@@ -256,8 +259,10 @@ func cmdEnsure(dbPath string, args []string) error {
 	fs := flag.NewFlagSet("ensure", flag.ContinueOnError)
 	cols := fs.Int("columns", 3, fmt.Sprintf("número de colunas ao criar (1-%d)", store.MaxColumns))
 	titlesFlag := fs.String("titles", "", "títulos das colunas separados por vírgula")
-	if err := parseFlags(fs, args); err != nil {
+	if stop, err := parseFlags(fs, args); err != nil {
 		return err
+	} else if stop {
+		return nil
 	}
 	if fs.NArg() != 1 {
 		return fmt.Errorf("uso: kanban ensure [--columns n | --titles \"A,B,C\"] <board>")
@@ -297,8 +302,10 @@ func cmdEnsure(dbPath string, args []string) error {
 func cmdAdd(dbPath string, args []string) error {
 	fs := flag.NewFlagSet("add", flag.ContinueOnError)
 	desc := fs.String("desc", "", "descrição do card")
-	if err := parseFlags(fs, args); err != nil {
+	if stop, err := parseFlags(fs, args); err != nil {
 		return err
+	} else if stop {
+		return nil
 	}
 	if fs.NArg() != 3 {
 		return fmt.Errorf("uso: kanban add [--desc texto] <board> <coluna> <título>")
@@ -318,8 +325,10 @@ func cmdAdd(dbPath string, args []string) error {
 
 func cmdMove(dbPath string, args []string) error {
 	fs := flag.NewFlagSet("move", flag.ContinueOnError)
-	if err := parseFlags(fs, args); err != nil {
+	if stop, err := parseFlags(fs, args); err != nil {
 		return err
+	} else if stop {
+		return nil
 	}
 	if fs.NArg() != 3 {
 		return fmt.Errorf("uso: kanban move <board> <título> <coluna>")
